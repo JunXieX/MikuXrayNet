@@ -12,13 +12,11 @@ import com.comphenix.protocol.events.PacketEvent;
 import com.comphenix.protocol.events.PacketPostAdapter;
 import com.comphenix.protocol.events.PacketPostListener;
 import com.comphenix.protocol.events.ScheduledPacket;
-import io.papermc.paper.math.Position;
 import java.util.ArrayList;
 import java.util.Deque;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
-import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
@@ -247,6 +245,12 @@ public final class ProtocolLibAsyncListener extends PacketAdapter {
         }
 
         @Override
+        public long sessionId(UUID playerId) {
+          PlayerWorldIndex.WorldContext context = PlayerWorldIndex.context(playerId);
+          return context == null ? -1L : context.session();
+        }
+
+        @Override
         public ChunkReplayCoordinator.Session<World> session(Player player) {
           if (stopping || !player.isOnline()) {
             return null;
@@ -296,11 +300,18 @@ public final class ProtocolLibAsyncListener extends PacketAdapter {
         @Override
         public void send(Player player, ChunkChangeJournal.Column column, int[] cells, int count,
             List<BlockData> states) {
-          Map<Position, BlockData> changes = new LinkedHashMap<>(Math.max(16, count * 2));
-          for (int i = 0, c = 0; c < count; i += 3, c++) {
-            changes.put(Position.block(cells[i], cells[i + 1], cells[i + 2]), states.get(c));
+          // 按 section 分段自建 MULTI_BLOCK_CHANGE，并带上「随包身份标记」：
+          // ① 一列可能跨多个 section，旧实现把整列塞进一次 Paper 调用，跨段整包被拒 → 必然退化到整列刷新；
+          // ② 其它观察分支（BlockChangeRevealListener / MONITOR / 合并器）据标记认出这是补发回声，
+          //    不会把补发坐标重新登记成世界变更——否则修订号被自己抬高，形成自持补发循环；
+          // ③ 构包失败时绝不发无标记包（那等于把补发记成真实变更）：小段退化为同样带标记的单格包，
+          //    其余情况抛给协调器转整列刷新。
+          int singleFallbackCells = ReplayPacketSender.send(deliveryManager, player, cells, count, states);
+          if (singleFallbackCells > 0) {
+            logThrottled("补发包结构不可用·已退化为逐格带标记包",
+                "补发段构包或自检失败，已退化为逐格单包（仍带随包身份标记，不会被记成世界变更）：格数 "
+                    + singleFallbackCells, null);
           }
-          player.sendMultiBlockChange(changes);
           stats.replayCells.add(count);
         }
 
@@ -319,6 +330,16 @@ public final class ProtocolLibAsyncListener extends PacketAdapter {
           stats.replayRegionFailures.increment();
           logThrottled("区块在途补发阶段失败：" + stage,
               "区块在途补发已转入重排或整列刷新（阶段 " + stage + "，列 " + column + "）", throwable);
+        }
+
+        @Override
+        public void coverageGap(ChunkChangeJournal.Column column, String reason) {
+          // 有限退避耗尽、列仍有效但再也补不出去：这是「最终覆盖缺口」，与过程兜底 failed(...) 分开计。
+          stats.replayCoverageLost.increment();
+          stats.replaySkipped.increment();
+          logThrottled("补发覆盖缺口:" + reason,
+              "区块在途补发最终覆盖缺口（列 " + column + "，原因 " + reason
+                  + "）：该列的在途方块更新已放弃补发，客户端可能保持旧状态直到区块重发", null);
         }
 
         @Override
@@ -524,6 +545,7 @@ public final class ProtocolLibAsyncListener extends PacketAdapter {
     }
     batches.clear();
     changeJournal.clear();
+    // 补发身份标记随包存活（NetworkMarker），没有需要在这里清理的全局表。
     if (deliveryObserver != null) {
       try {
         deliveryManager.removePacketListener(deliveryObserver);
@@ -600,7 +622,9 @@ public final class ProtocolLibAsyncListener extends PacketAdapter {
             event.getNetworkMarker().addPostListener(new ChunkContextCarrier(getPlugin(), context));
             return;
           }
-          ChunkChangeJournal.Ticket ticket = changeJournal.open(playerId, world, x, z);
+          // 第 5 参是「世界会话代次」：同名世界重连/换维后旧代次的迟到补发会被协调器取消
+          // （见 ChunkReplayCoordinator#valid），因此这里必须传与本封包快照同源的 context.session()。
+          ChunkChangeJournal.Ticket ticket = changeJournal.open(playerId, world, x, z, context.session());
           pending = ticket;
           // 同一份快照随包固定下来（见 ChunkWriteObserver / ChunkDeliverySignal）：异步回调与写出确认
           // 都从同一个 NetworkMarker 读回，既不重复查表，也不会与「换世界后再查一次」的结果错配。
@@ -708,6 +732,14 @@ public final class ProtocolLibAsyncListener extends PacketAdapter {
   }
 
   private void observeUpdatesWithoutRevealer(PacketEvent event, UUID playerId, String world) {
+    // 身份快路：本插件自己发出的方块包（区块补发、空气纠正等自建包）不是世界变更，绝不能登记进日志
+    // （否则修订号被自己抬高 → 自持补发循环）。判定按随包身份标记，不看坐标/时间——同一格在补发前后
+    // 发生的真实变更照常记账。
+    // 注意：本分支是「显形未启用」时唯一的记账入口，但自建包与显形开关<b>无关</b>（预显关闭时空气纠正
+    // 照样运行），所以这里的早退是那条路径的唯一保障，不能以「两条路径不交叉」为由放宽或下移。
+    if (ReplayPackets.isReplay(event)) {
+      return;
+    }
     var packet = event.getPacket();
     if (event.getPacketType() == PacketType.Play.Server.BLOCK_CHANGE) {
       var position = packet.getBlockPositionModifier().readSafely(0);
@@ -1356,12 +1388,9 @@ public final class ProtocolLibAsyncListener extends PacketAdapter {
     // 也不清新会话的已显形标记。同身份重复发布复用同一实例，所以同一世界内的重复事件不会误判。
     // 注意：这里只判定「写出后回调」该不该继续；ticket 的身份语义（写入/补发/摘除）完全不变。
     if (stopping || bound == null || PlayerWorldIndex.context(playerId) != bound) {
-      // 确认到了、但这一列的在途更新已不可能补出去（会话/世界已经变了）：属「覆盖丢失」，
-      // 与「确认根本没来」的淘汰分开计数，否则真机上无法区分是断连还是调度。
-      if (changeJournal.hasPending(ticket)) {
-        stats.replayCoverageLost.increment();
-        stats.replaySkipped.increment();
-      }
+      // 离开 / 换世界 / 会话代次已变：这是「取消」，不是「最终缺口」——只收账，不增
+      // replayCoverageLost/replaySkipped（缺口口径唯一来源是 Bridge.coverageGap，见 task-54 的分工）。
+      // 否则断连与真丢更新会在同一个计数里混着涨，面板上无法区分。
       changeJournal.finish(ticket, false);
       return;
     }

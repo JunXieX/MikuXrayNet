@@ -189,9 +189,7 @@ class ChunkReplayCoordinatorTest {
     assertEquals(1, fixture.players.size());
 
     fixture.refreshResult = true;
-    fixture.runPlayer();
-    assertEquals(1, fixture.regions.size());
-    fixture.runRegion();
+    fixture.runAll();
     assertEquals(2, fixture.refreshes.size());
     assertFalse(fixture.journal.isCurrent(PLAYER, ticket));
   }
@@ -324,6 +322,7 @@ class ChunkReplayCoordinatorTest {
     for (int i = 0; i < ChunkReplayCoordinator.MAX_WAIT_TICKS; i++) {
       fixture.runPlayer();
     }
+    fixture.chunkSent = true; // false 时仍 loaded + ready，才属于短暂无就绪并重试
     fixture.runRegion();
     assertTrue(fixture.journal.isCurrent(PLAYER, ticket), "refreshChunk=false 表示没有刷新，不能收账");
     assertEquals(1, fixture.players.size(), "失败票必须延迟重排");
@@ -384,6 +383,122 @@ class ChunkReplayCoordinatorTest {
     assertTrue(fixture.players.size() <= 1, "每轮只应派生一个下一轮玩家任务");
   }
 
+  @Test
+  void notWatchingAndUnloadedColumnsCancelWithoutFinalGap() {
+    Fixture notWatching = new Fixture(1024);
+    var ticket = notWatching.openReady(0, 0);
+    notWatching.chunkSent = false;
+    notWatching.refreshResult = false;
+    notWatching.coordinator.written(HANDLE, PLAYER, ticket, notWatching.lastWritten);
+    for (int i = 0; i < ChunkReplayCoordinator.MAX_WAIT_TICKS; i++) {
+      notWatching.runPlayer();
+    }
+    notWatching.runRegion();
+    notWatching.runPlayer();
+    assertFalse(notWatching.journal.isCurrent(PLAYER, ticket));
+    assertTrue(notWatching.gaps.isEmpty());
+    assertTrue(notWatching.players.isEmpty());
+
+    Fixture unloaded = new Fixture(0);
+    var old = unloaded.journal.open(PLAYER, "world", 0, 0);
+    unloaded.journal.record(PLAYER, "world", 1, 2, 3);
+    var written = unloaded.journal.written(PLAYER, old);
+    unloaded.chunkLoaded = false;
+    unloaded.coordinator.written(HANDLE, PLAYER, old, written);
+    unloaded.runRegion();
+    assertFalse(unloaded.journal.isCurrent(PLAYER, old));
+    assertTrue(unloaded.gaps.isEmpty());
+    assertTrue(unloaded.players.isEmpty());
+  }
+
+  @Test
+  void validRefreshFailuresUseBoundedExponentialBackoffThenReportOneGap() {
+    Fixture fixture = new Fixture(0);
+    var ticket = fixture.journal.open(PLAYER, "world", 0, 0);
+    fixture.journal.record(PLAYER, "world", 1, 2, 3);
+    var written = fixture.journal.written(PLAYER, ticket);
+    fixture.refreshResult = false;
+    fixture.coordinator.written(HANDLE, PLAYER, ticket, written);
+    fixture.runAll();
+
+    assertEquals(6, fixture.refreshes.size());
+    assertEquals(1, fixture.gaps.size());
+    assertEquals(List.of(5L, 10L, 20L, 40L, 80L),
+        fixture.playerDelays.stream().filter(delay -> delay > 0).toList());
+    assertFalse(fixture.journal.isCurrent(PLAYER, ticket));
+  }
+
+  @Test
+  void evictedEmptyRetriesAreBoundedAndInvalidSessionCancels() {
+    Fixture fixture = new Fixture(1024);
+    var column = new ChunkChangeJournal.Column("world", 0, 0, 1L);
+    fixture.refreshResult = false;
+    fixture.coordinator.evicted(PLAYER, column);
+    fixture.runAll();
+    assertEquals(6, fixture.refreshes.size());
+    assertEquals(1, fixture.gaps.size());
+
+    Fixture rejoined = new Fixture(1024);
+    rejoined.sessionId = 2L;
+    rejoined.coordinator.evicted(PLAYER, column);
+    assertTrue(rejoined.regions.isEmpty());
+    assertTrue(rejoined.gaps.isEmpty());
+  }
+
+  @Test
+  void sameCoordinateNewGenerationDoesNotInheritOldDirtyCells() {
+    Fixture fixture = new Fixture(1024);
+    var old = fixture.journal.open(PLAYER, "world", 0, 0, 1L);
+    fixture.journal.record(PLAYER, "world", 1, 2, 3);
+    assertTrue(fixture.journal.hasPending(old));
+    var next = fixture.journal.open(PLAYER, "world", 0, 0, 2L);
+    assertFalse(fixture.journal.hasPending(next));
+    assertFalse(fixture.journal.written(PLAYER, old).current());
+  }
+
+  @Test
+  void droppedOldGenerationRegionTimeoutCancelsWithoutTouchingNewSession() {
+    Fixture fixture = new Fixture(1024);
+    var ticket = fixture.journal.open(PLAYER, "world", 0, 0, 1L);
+    fixture.journal.record(PLAYER, "world", 1, 2, 3);
+    var written = fixture.journal.written(PLAYER, ticket);
+    fixture.dropNextRegion = true;
+    fixture.coordinator.written(HANDLE, PLAYER, ticket, written);
+    fixture.runPlayer();
+    fixture.sessionId = 2L;
+    fixture.runGlobal();
+    assertFalse(fixture.journal.isCurrent(PLAYER, ticket));
+    assertTrue(fixture.gaps.isEmpty());
+    fixture.run(fixture.droppedRegions.removeFirst());
+    assertTrue(fixture.sends.isEmpty());
+  }
+
+  @Test
+  void perPlayerRefreshColumnsAreDeduplicatedAndBounded() {
+    Fixture fixture = new Fixture(1024);
+    for (int i = 0; i < 256; i++) {
+      fixture.coordinator.evicted(PLAYER, new ChunkChangeJournal.Column("world", i, 0, 1L));
+    }
+    fixture.coordinator.evicted(PLAYER, new ChunkChangeJournal.Column("world", 0, 0, 1L));
+    assertEquals(256, fixture.regions.size(), "同列只保留一个区域刷新");
+    fixture.coordinator.evicted(PLAYER, new ChunkChangeJournal.Column("world", 256, 0, 1L));
+    assertEquals(256, fixture.regions.size());
+    assertEquals(1, fixture.gaps.size(), "超出每玩家列上限必须成为可见最终缺口");
+  }
+
+  @Test
+  void latePacketDuringInflightRefreshGetsExactlyOneFollowUp() {
+    Fixture fixture = new Fixture(1024);
+    var column = new ChunkChangeJournal.Column("world", 0, 0, 1L);
+    fixture.coordinator.evicted(PLAYER, column);
+    fixture.coordinator.evicted(PLAYER, column);
+    fixture.runRegion();
+    assertEquals(1, fixture.regions.size());
+    fixture.runRegion();
+    assertEquals(2, fixture.refreshes.size());
+    assertTrue(fixture.regions.isEmpty());
+  }
+
   private static final class Fixture implements ChunkReplayCoordinator.Bridge<String, String, String> {
     private enum Kind { PLAYER, REGION, GLOBAL }
     private record Task(Kind kind, Runnable action, Runnable retired) {
@@ -396,6 +511,8 @@ class ChunkReplayCoordinatorTest {
     private final List<String> regionReads = new ArrayList<>();
     private final List<List<String>> sends = new ArrayList<>();
     private final List<String> refreshes = new ArrayList<>();
+    private final List<Long> playerDelays = new ArrayList<>();
+    private final List<String> gaps = new ArrayList<>();
     private final ChunkChangeJournal journal;
     private final ChunkReplayCoordinator<String, String, String> coordinator;
     private ChunkChangeJournal.Written lastWritten;
@@ -406,6 +523,8 @@ class ChunkReplayCoordinatorTest {
     private boolean failNextPlayer;
     private boolean dropNextRegion;
     private boolean refreshResult = true;
+    private boolean chunkLoaded = true;
+    private long sessionId = 1L;
     private boolean openOnRefresh;
     private boolean recordOnRefresh;
     private ChunkChangeJournal.Ticket refreshOpened;
@@ -490,6 +609,16 @@ class ChunkReplayCoordinatorTest {
     }
 
     @Override
+    public long sessionId(UUID playerId) {
+      return online ? sessionId : -1L;
+    }
+
+    @Override
+    public void coverageGap(ChunkChangeJournal.Column column, String reason) {
+      gaps.add(column + ":" + reason);
+    }
+
+    @Override
     public ChunkReplayCoordinator.Session<String> session(String player) {
       require(Kind.PLAYER);
       return online ? new ChunkReplayCoordinator.Session<>(sessionWorld, "world") : null;
@@ -502,6 +631,7 @@ class ChunkReplayCoordinatorTest {
 
     @Override
     public boolean schedulePlayer(String player, Runnable task, Runnable retired, long delayTicks) {
+      playerDelays.add(delayTicks);
       if (failNextPlayer) {
         failNextPlayer = false;
         return false;
@@ -536,7 +666,7 @@ class ChunkReplayCoordinatorTest {
     @Override
     public boolean chunkLoaded(String world, ChunkChangeJournal.Column column) {
       require(Kind.REGION);
-      return true;
+      return chunkLoaded;
     }
 
     @Override

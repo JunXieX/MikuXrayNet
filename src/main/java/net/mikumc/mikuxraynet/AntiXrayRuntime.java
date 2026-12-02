@@ -8,6 +8,7 @@ import java.util.logging.Logger;
 import net.mikumc.mikuxraynet.antixray.BlockChangeRevealListener;
 import net.mikumc.mikuxraynet.antixray.ChunkChangeJournal;
 import net.mikumc.mikuxraynet.antixray.ChunkRevealBook;
+import net.mikumc.mikuxraynet.antixray.DigAirCorrector;
 import net.mikumc.mikuxraynet.antixray.LeakFilterListener;
 import net.mikumc.mikuxraynet.antixray.NeighborChunkProvider;
 import net.mikumc.mikuxraynet.antixray.ObfuscatedChunkIndex;
@@ -61,6 +62,15 @@ public final class AntiXrayRuntime {
   private volatile ProximityRevealer proximityRevealer;
   private volatile BlockChangeRevealListener blockChangeRevealListener;
   private volatile LeakFilterListener leakFilterListener;
+  /**
+   * 入站挖掘/右键的「服务端空气」纠正器（{@link DigAirCorrector}）。
+   *
+   * <p><b>与邻近显形相互独立</b>：真机事故是<b>普通沙</b>，它的空气格根本不在矿物伪装索引里。若把纠正器挂在
+   * {@link ProximityRevealer} 上（该实例只在 {@code proximity.enabled} 时创建），预显一关整条纠正就消失，
+   * 真实故障永远修不到。因此它在 {@code startProximity} 的「索引为空早退」<b>之前</b>启动，
+   * 并在 {@code stopProximity} 里停用。
+   */
+  private volatile DigAirCorrector digAirCorrector;
   /**
    * 按区块共享的伪装坐标索引（内存 = O(有伪装的已加载区块数)）。
    *
@@ -315,6 +325,19 @@ public final class AntiXrayRuntime {
       return;
     }
 
+    // 挖掘空气格纠正：与「邻近显形是否开启」<b>无关</b>——事故是普通沙，空气格不在伪装索引里，因此必须在
+    // 下面「索引为空早退」<b>之前</b>装配。它只做「服务端真实空气 + 准星可及 + 已下发区块」的单播。
+    if (digAirCorrector == null) {
+      try {
+        DigAirCorrector corrector = new DigAirCorrector(plugin, protocolManager);
+        if (corrector.start()) {
+          this.digAirCorrector = corrector;
+        }
+      } catch (Throwable throwable) {
+        logger.log(Level.WARNING, "挖掘空气格纠正启动失败（已跳过，不影响其它模块）", throwable);
+      }
+    }
+
     if (chunkIndex == null || revealed == null) {
       // 配置主动关闭：不是异常，降为 FINE
       logger.fine("邻近显形已在配置中关闭（antixray.yml: proximity.enabled=false）");
@@ -434,6 +457,16 @@ public final class AntiXrayRuntime {
    *                     索引只在区块下发时写入，清空会让已加载区块的伪装坐标永久失联）。
    */
   private void stopProximity(boolean clearIndexes) {
+    // 纠正器不依赖显形器：先注销它的入站监听，停用后不会再有新任务投递，再停下面的显形链。
+    if (digAirCorrector != null) {
+      DigAirCorrector corrector = digAirCorrector;
+      digAirCorrector = null;
+      try {
+        corrector.stop();
+      } catch (Throwable throwable) {
+        logger.log(Level.WARNING, "停用挖掘空气格纠正失败（已忽略，继续停显形）", throwable);
+      }
+    }
     // 先摘「区块包放行后」回调：它持有 revealer 的实例引用，必须早于 revealer 停用清掉，
     // 否则停用后仍可能有在途区块包的回调把已停用的 revealer 唤醒（stop() 的闸门虽能兜住，但没必要留引用）。
     if (protocolLibHook != null) {

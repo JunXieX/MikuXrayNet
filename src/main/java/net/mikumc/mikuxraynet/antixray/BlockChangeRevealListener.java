@@ -162,6 +162,14 @@ public final class BlockChangeRevealListener extends PacketAdapter {
 
   @Override
   public void onPacketSending(PacketEvent event) {
+    // 身份快路（必须先于一切解析）：本插件自己发出的补发包/回声包不是世界变更。
+    // 判定按随包身份标记（ReplayPackets），不看坐标、不看时间——同一格在补发前后发生的
+    // 真实变更照常记账；而补发回声若被记成变更，会把修订号自己抬高、形成自持补发循环，
+    // 还会把该坐标从共享伪装索引里摘掉（其它玩家的周期显形因此少一个坐标）。
+    // 未登记的包（普通世界变更）没有该标记，判定就是一次 null/instanceof，无锁无状态。
+    if (ReplayPackets.isReplay(event)) {
+      return;
+    }
     Player player = event.getPlayer();
     if (player == null) {
       return;

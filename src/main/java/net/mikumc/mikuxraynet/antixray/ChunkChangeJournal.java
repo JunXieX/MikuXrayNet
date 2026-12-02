@@ -18,11 +18,21 @@ public final class ChunkChangeJournal {
   private static final int MAX_DIRTY_SECTIONS_PER_RECEIVER = 1024;
   private static final long EXPIRY_NANOS = TimeUnit.SECONDS.toNanos(35);
 
-  record Column(String world, int x, int z) {
+  record Column(String world, int x, int z, long generation) {
+    Column(String world, int x, int z) {
+      this(world, x, z, 0L);
+    }
+  }
+
+  private record ColumnKey(String world, int x, int z) {
+  }
+
+  private static ColumnKey key(Column column) {
+    return new ColumnKey(column.world(), column.x(), column.z());
   }
 
   static final class Receiver {
-    private final LinkedHashMap<Column, Ticket> columns = new LinkedHashMap<>();
+    private final LinkedHashMap<ColumnKey, Ticket> columns = new LinkedHashMap<>();
     private final LinkedHashSet<Ticket> ready = new LinkedHashSet<>();
     private boolean draining;
     private int dirtySections;
@@ -43,6 +53,7 @@ public final class ChunkChangeJournal {
     private long refreshRevision;
     private long truncatedRevision;
     int retries;
+    int regionFailures;
 
     private Ticket(Receiver receiver, Column column) {
       this.receiver = receiver;
@@ -85,15 +96,24 @@ public final class ChunkChangeJournal {
   }
 
   Ticket open(UUID player, String world, int x, int z) {
+    return open(player, world, x, z, 0L);
+  }
+
+  Ticket open(UUID player, String world, int x, int z, long generation) {
     Receiver receiver = recipients.computeIfAbsent(player, ignored -> new Receiver());
-    Column column = new Column(world, x, z);
+    Column column = new Column(world, x, z, generation);
     Ticket next = new Ticket(receiver, column);
     List<Column> evicted = null;
     synchronized (receiver) {
-      Ticket previous = receiver.columns.remove(column);
+      Ticket previous = receiver.columns.remove(key(column));
       if (previous != null) {
         receiver.ready.remove(previous);
-        if (previous.wholeColumnRefresh) {
+        if (previous.column.generation() != column.generation()) {
+          // 同名换世界/重登只按坐标找到旧票，但绝不继承上一会话的脏格。
+          releaseDirty(previous);
+          previous.truncated = false;
+          receiver.draining = false;
+        } else if (previous.wholeColumnRefresh) {
           inheritAfterWholeColumnRefresh(previous, next);
         } else {
           // 普通新快照继承尚未修复的格子；旧回调不再有权补发。
@@ -120,7 +140,7 @@ public final class ChunkChangeJournal {
         }
         remove(head);
       }
-      receiver.columns.put(column, next);
+      receiver.columns.put(key(column), next);
     }
     if (evicted != null) {
       // 调度与整列刷新一律在 journal 锁外，Paper 上区域回调可能立即执行。
@@ -140,7 +160,7 @@ public final class ChunkChangeJournal {
       if (receiver.columns.isEmpty()) {
         return false;
       }
-      Ticket ticket = receiver.columns.get(new Column(world, x, z));
+      Ticket ticket = receiver.columns.get(new ColumnKey(world, x, z));
       return ticket != null;
     }
   }
@@ -150,7 +170,7 @@ public final class ChunkChangeJournal {
     if (receiver != null) {
       synchronized (receiver) {
         if (!receiver.columns.isEmpty()) {
-          set(receiver.columns.get(new Column(world, x >> 4, z >> 4)), x, y, z);
+          set(receiver.columns.get(new ColumnKey(world, x >> 4, z >> 4)), x, y, z);
         }
       }
     }
@@ -164,7 +184,7 @@ public final class ChunkChangeJournal {
         if (receiver.columns.isEmpty()) {
           return;
         }
-        Ticket ticket = receiver.columns.get(new Column(world, coordinates[0] >> 4, coordinates[2] >> 4));
+        Ticket ticket = receiver.columns.get(new ColumnKey(world, coordinates[0] >> 4, coordinates[2] >> 4));
         if (ticket == null) {
           return;
         }
@@ -264,7 +284,7 @@ public final class ChunkChangeJournal {
       return null;
     }
     synchronized (receiver) {
-      Ticket ticket = receiver.columns.get(column);
+      Ticket ticket = receiver.columns.get(key(column));
       if (ticket != null) {
         ticket.wholeColumnRefresh = true;
         ticket.refreshRevision = ticket.revision;
@@ -466,7 +486,7 @@ public final class ChunkChangeJournal {
   }
 
   private static boolean current(Ticket ticket) {
-    return ticket.receiver.columns.get(ticket.column) == ticket;
+    return ticket.receiver.columns.get(key(ticket.column)) == ticket;
   }
 
   private static boolean hasDirty(Ticket ticket) {
@@ -474,7 +494,7 @@ public final class ChunkChangeJournal {
   }
 
   private static void remove(Ticket ticket) {
-    ticket.receiver.columns.remove(ticket.column, ticket);
+    ticket.receiver.columns.remove(key(ticket.column), ticket);
     ticket.receiver.ready.remove(ticket);
     releaseDirty(ticket);
   }

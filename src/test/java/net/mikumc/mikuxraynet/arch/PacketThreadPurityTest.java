@@ -64,6 +64,9 @@ class PacketThreadPurityTest {
         "onPacketSending", "unregisterSingle", "unregisterMulti", "observeChange", "isOurRevealEcho",
         "recordChange", "worldNameOf", "exposes");
     strict("antixray/LeakFilterListener.java", "onPacketSending", "worldNameOf");
+    // 入站挖掘/右键观察者（task-55）：封包线程只读坐标与限频，判定/读世界/发包全在玩家所属线程，
+    // 因此本回调体必须保持「无 .getWorld( / .getLocation(」——登记进来即由守门用例持续核实。
+    strict("antixray/DigAirCorrector.java", "onPacketReceiving");
     strict("antixray/OcclusionPatchListener.java",
         "onPacketSending", "patchSingle", "patchMulti", "worldNameOf");
     strict("bandwidth/AfkTracker.java", "onPacketSending", "handleLowValuePacket");

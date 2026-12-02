@@ -7,6 +7,9 @@ import com.comphenix.protocol.events.ListenerPriority;
 import com.comphenix.protocol.events.PacketAdapter;
 import com.comphenix.protocol.events.PacketContainer;
 import com.comphenix.protocol.events.PacketEvent;
+import com.comphenix.protocol.events.PacketPostAdapter;
+import com.comphenix.protocol.events.PacketPostListener;
+import com.comphenix.protocol.events.NetworkMarker;
 import com.comphenix.protocol.wrappers.BlockPosition;
 import com.comphenix.protocol.wrappers.WrappedBlockData;
 import io.papermc.paper.threadedregions.scheduler.EntityScheduler;
@@ -19,12 +22,15 @@ import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.logging.Level;
+import net.mikumc.mikuxraynet.antixray.ReplayPackets;
 import net.mikumc.mikuxraynet.antixray.SectionCoords;
 import net.mikumc.mikuxraynet.bandwidth.BlockChangeBatch.Update;
 import net.mikumc.mikuxraynet.config.BandwidthConfig;
@@ -105,12 +111,21 @@ import org.bukkit.plugin.Plugin;
  * packed short 直接解包记账，不必解析出 {@code WrappedBlockData}）。这层标记不能省——否则缓冲里
  * 同坐标的旧态会在窗口到期时把本包刚下发的新态覆盖回去（方块回退）。
  *
- * <p><b>last-write-wins 的微秒级残余窗口（已接受，勿当 bug 修）</b>：{@code passed} 集合是在
- * 持锁的临界区里「读取 + 剔除旧态」的，但把合并包发到客户端发生在<b>释放锁之后</b>。
- * 因此「本窗口内某坐标经立即放行先行下发」与「合并包真正抵达客户端」之间存在一个微秒级窗口：
- * 若该坐标恰在此窗口内又发生一次新的变更，客户端理论上可能在极短时间内看到「新→旧→新」的抖动。
- * 后果仅为<b>一帧级</b>的方块观感抖动，不丢更新、不影响判定，且窗口宽度远小于客户端一帧；
- * 引入跨线程顺序屏障来消除它得不偿失，故此处<b>明确接受该窗口并文档化</b>，不改变行为。
+ * <p><b>last-write-wins 只覆盖「封存前」——封存后的直发必须补正</b>：{@code passed} 集合在
+ * {@code flushInternal} / {@code discard} 的临界区里读取并剔除，但合并包真正写出发生在<b>释放锁之后</b>，
+ * 而 {@code pending} 已在同一临界区里被摘除。于是「已封存、尚未写出」这段（聚簇 + 世界复核 + 构包 +
+ * 逐段写出，最坏几十毫秒）里发生的<b>直接下发</b>既进不了 {@code passed}（旧 {@code Pending} 已摘表，
+ * 三个登记入口全部早退），也不会再被任何人重发：旧批随后写出就把刚下发的新态盖回旧态。
+ *
+ * <p>这不是「一帧抖动」：如果这一格此后再没有更新（例如玩家挖掉的那一格就是最后一次变更），
+ * 客户端会<b>永久</b>停在旧方块上——挖不掉的假方块。把这一段当成「微秒级、可接受」是错的：
+ * 窗口宽度等于一次冲刷的构造成本，而直发路径（近身立即放行 / 批量直通 / 两源未知 fail-open /
+ * 其它模块的 replay 补发包）里任何一条都会命中。
+ *
+ * <p>因此封存后立即发布一份 {@link LateWrites} 登记簿（在 {@code flushed} 置位之前，见
+ * {@code flushInternal} 的顺序说明），把这段窗口里的直发按「坐标 → 最新值」记下来；交付完成后由
+ * {@link #correctLateDeliveries} 按每坐标版本补写（必要时多轮 + 收尾校正）。补写走本模块自己的合并发送路径
+ * （{@code sendServerPacket(..., false)}），不过过滤链、不会被重新登记成世界变更。
  */
 public final class BlockChangeMerger extends PacketAdapter implements Listener {
 
@@ -133,6 +148,26 @@ public final class BlockChangeMerger extends PacketAdapter implements Listener {
    * 做成常量便于日后按基准数据调整。
    */
   static final int MULTI_BLOCK_BATCH_THRESHOLD = 8;
+
+  /**
+   * 迟到直发补正的轮次上限：每轮只补「比该坐标已写版本更新」的直发，某一轮没有新增即收敛退出。
+   *
+   * <p>取 4 + 一次收尾校正：每轮补正只是每 section 一个很小的包，轮次代价可忽略；而连续多轮仍有新增
+   * 说明该格正被高频直发持续覆盖（连点/连挖同一格）。此时仍要做最后一次收尾校正——绝不把「还有更新
+   * 没写」留在旧值上收工——随后自检并计数，供诊断区分「正常收敛」与「热点格」。
+   */
+  private static final int LATE_CORRECTION_ROUNDS = 4;
+
+  /**
+   * 补正的时间预算（毫秒）：轮次上限之外再加一道时间闸，保证一次交付的收尾工作量有硬上界。
+   *
+   * <p>只有「该格正在被高频直发覆盖」时才会真正用到它；正常收敛在第一轮就退出。
+   */
+  private static final long LATE_CORRECTION_BUDGET_MILLIS = 2L;
+
+  /** 时间预算的纳秒形式（避免热路径反复换算）。 */
+  private static final long LATE_CORRECTION_BUDGET_NANOS =
+      TimeUnit.MILLISECONDS.toNanos(LATE_CORRECTION_BUDGET_MILLIS);
 
   /**
    * 纯函数判定：一个出站方块变更包是否「已聚合成批量」而应直接放行、不进合并窗口。
@@ -220,6 +255,153 @@ public final class BlockChangeMerger extends PacketAdapter implements Listener {
     private Pending(UUID uuid, int maxEntries) {
       this.uuid = uuid;
       this.batch = new BlockChangeBatch<>(maxEntries);
+    }
+  }
+
+  /**
+   * 「迟到直发」登记簿：一批合并包<b>已封存</b>（{@code flushed} 已置位、已摘出 {@code pending} 表）、
+   * <b>尚未写出</b> 的这段时间里，封包线程仍可能把同坐标的<b>更新</b>直接下发给客户端（近身立即放行、
+   * 已聚合批量直通、两源未知时的 fail-open 放行、以及其它模块的 replay 补发包）。此时 {@code passed}
+   * 已不是它们的去处（封存时已复制完毕，旧 {@code Pending} 也已摘表），旧批若照常写出，
+   * 客户端最终会停在<b>旧态</b>——而这一格可能此后再无更新，所以那不是「一帧抖动」，是永久鬼影。
+   *
+   * <p><b>本类只做记账，不做判定</b>：记下「坐标 → 直发时的最新值」，交付完成后由
+   * {@link BlockChangeMerger#correctLateDeliveries} 按每坐标版本补写（必要时多轮 + 收尾）。补写用的是本模块自己的
+   * 合并发送路径（{@code filters=false}），不经过任何监听器，不会自我递归、也不会被登记成新的世界变更。
+   *
+   * <p><b>为什么「写出后再查一次」就够了</b>：直发线程（封包线程）的顺序是「先登记、后由管线写出」。
+   * 因此「某条直发没被本次补正看到」等价于「它在本次写出<b>之后</b>才登记」，也就等价于「它写在我们
+   * 之后」——那一格最终仍是直发的新态，无需补。这条封闭性把「查与写之间的窗口」消掉了。
+   *
+   * <p><b>只记同一代世界</b>：换了世界/连接的直发与本批无关（本批会被冲刷判定拦下或整列重建），
+   * 拿它补正只会把别的世界的坐标画进来。
+   *
+   * <p><b>值类型是泛型＝测试缝</b>：生产只有 {@code WrappedBlockData}，离线用例用等值对象（字符串）
+   * 驱动同一套顺序逻辑——{@code WrappedBlockData} 依赖服务端注册表，离线造不出来。
+   */
+  static final class LateWrites<T> {
+    /**
+     * 一条按坐标记录的直发：<b>每坐标独立版本号</b> + 当时下发的值。
+     *
+     * <p><b>为什么版本按坐标而不是全局流水号</b>：全局序号必须先取号再写表，两次操作之间被调度走，
+     * 就会出现「小号晚发布」；而补正只能按一个全局 floor 推进，那个慢发布的小号会被大号推高的 floor
+     * 永久跳过（该坐标停在旧态）。按坐标 {@code compute} 原子递增既不会漏号，也不会让一个坐标的推进
+     * 影响另一个坐标。
+     */
+    record Delivery<T>(long version, T data) {
+    }
+
+    private final WorldContext context;
+    private final ConcurrentHashMap<Coord, Delivery<T>> entries = new ConcurrentHashMap<>();
+
+    LateWrites(WorldContext context) {
+      this.context = context;
+    }
+
+    /** 登记一次直发（值已解析）；世界代次不符一律丢弃（见类注释）。 */
+    void record(WorldContext now, List<Update<T>> updates) {
+      if (!sameGeneration(now) || updates == null || updates.isEmpty()) {
+        return;
+      }
+      for (Update<T> update : updates) {
+        Coord coord = new Coord(update.x(), update.y(), update.z());
+        // 同一个键的 compute 是原子的：版本号只会在该坐标自己身上递增，不存在取号与写表之间的窗口
+        entries.compute(coord, (ignored, old) ->
+            new Delivery<>(old == null ? 1L : old.version() + 1L, update.value()));
+      }
+    }
+
+    /**
+     * 该坐标是否有比 {@code floor} 更新的直发；有则返回最新那一条。
+     *
+     * <p>{@code floor} 是<b>这个坐标</b>已经写出的版本（0 = 还是封存时的旧值）。
+     */
+    Delivery<T> newest(Coord coord, long floor) {
+      Delivery<T> delivery = entries.get(coord);
+      return delivery != null && delivery.version() > floor ? delivery : null;
+    }
+
+    /** 登记条目数（交付完成后据此跳过补正的整段逻辑）。 */
+    int size() {
+      return entries.size();
+    }
+
+    /** 这些坐标里是否还有比 {@code written} 更好的直发（补正收尾的自检）。 */
+    boolean hasNewerThan(List<List<Update<T>>> survivors, Map<Coord, Long> written) {
+      for (List<Update<T>> cluster : survivors) {
+        for (Update<T> update : cluster) {
+          Coord coord = new Coord(update.x(), update.y(), update.z());
+          Long floor = written.get(coord);
+          if (newest(coord, floor == null ? 0L : floor) != null) {
+            return true;
+          }
+        }
+      }
+      return false;
+    }
+
+    boolean sameGeneration(WorldContext now) {
+      return context != null && now != null && context.session() == now.session()
+          && context.worldName().equals(now.worldName());
+    }
+  }
+
+  /**
+   * 按玩家维护在途批次（{@link LateWrites}）。
+   *
+   * <p><b>为什么是列表</b>：同一玩家极少数情况下会同时有两个在途批次——冲刷线程上的一条，加上切维 /
+   * 黑名单 / 停用入口在区域线程或封包线程上内联交付的一条。用单槽会让后一条把前一条顶掉，被顶掉的那条
+   * 写出时就没有补正依据了。列表只在 begin/finish（每批一次）改动，直发快路只做一次 CHM 读。
+   *
+   * <p><b>begin/finish 用 compute 而不是 get/put</b>：两者都改同一个键，get/put 之间若被 finish 摘表，
+   * 新登记簿就会落在一张已经没人读的列表上——那条批次从此没有补正依据，而它恰好是最新的那条。
+   */
+  static final class LateWriteRegistry<T> {
+    private final ConcurrentHashMap<UUID, CopyOnWriteArrayList<LateWrites<T>>> logs =
+        new ConcurrentHashMap<>();
+
+    LateWrites<T> begin(UUID playerId, WorldContext context) {
+      LateWrites<T> log = new LateWrites<>(context);
+      logs.compute(playerId, (ignored, list) -> {
+        CopyOnWriteArrayList<LateWrites<T>> next = list == null ? new CopyOnWriteArrayList<>() : list;
+        next.add(log);
+        return next;
+      });
+      return log;
+    }
+
+    void finish(UUID playerId, LateWrites<T> log) {
+      logs.computeIfPresent(playerId, (ignored, list) -> {
+        list.remove(log);
+        return list.isEmpty() ? null : list;
+      });
+    }
+
+    /** 直发快路：没有在途批次时只有一次 {@code isEmpty} + 返回（绝大多数包走这里）。 */
+    void record(UUID playerId, WorldContext now, List<Update<T>> updates) {
+      if (logs.isEmpty() || updates == null || updates.isEmpty()) {
+        return;
+      }
+      CopyOnWriteArrayList<LateWrites<T>> list = logs.get(playerId);
+      if (list == null) {
+        return;
+      }
+      for (LateWrites<T> log : list) {
+        log.record(now, updates);
+      }
+    }
+
+    boolean isEmpty() {
+      return logs.isEmpty();
+    }
+
+    /** 在途批次数（诊断 / 用例）。 */
+    int activeBatches() {
+      int count = 0;
+      for (CopyOnWriteArrayList<LateWrites<T>> list : logs.values()) {
+        count += list.size();
+      }
+      return count;
     }
   }
 
@@ -333,6 +515,13 @@ public final class BlockChangeMerger extends PacketAdapter implements Listener {
   private final ScheduledThreadPoolExecutor flusher;
   private final ConcurrentHashMap<UUID, Pending> pending = new ConcurrentHashMap<>();
   /**
+   * 在途批次的「迟到直发」登记（见 {@link LateWrites}）。
+   *
+   * <p>直发快路只做一次 {@code isEmpty} + 一次 CHM 读；没有批次在途时零分配、零锁。它补的是
+   * {@code passed} 覆盖不到的那一段：<b>已封存、尚未写出</b>。
+   */
+  private final LateWriteRegistry<WrappedBlockData> lateWrites = new LateWriteRegistry<>();
+  /**
    * 最近处置环（取证用，容量固定 32 条）：只记多坐标包与「丢弃 / 补发 / 合批校验失败」。
    *
    * <p>面板上的总数回答不了「这两片门到底怎么样了」——实机反馈「门只开一半」时，一份 dump 只能显示
@@ -394,6 +583,27 @@ public final class BlockChangeMerger extends PacketAdapter implements Listener {
    */
   private volatile ScheduledTask watchdog;
   private final AtomicInteger errorCounter = new AtomicInteger();
+  /** 迟到直发补正的轮次数（每写出一轮补正包 +1）；诊断与离线用例共用。 */
+  private final AtomicLong lateCorrections = new AtomicLong();
+  /** 补正轮次用尽仍有新增的次数：持续非 0 说明某格被高频直发反复覆盖（正常恒为 0）。 */
+  private final AtomicLong lateCorrectionExhausted = new AtomicLong();
+  /** 随包 post-listener 实际到达的次数：>0 才说明「写出后复核」这条时序路径在本服活着（发布门槛用）。 */
+  private final AtomicLong orderedPostWrites = new AtomicLong();
+  /**
+   * 已封存批次（有实包）在交付/补正过程中因异常中止的次数。
+   *
+   * <p>为什么单列：这类中止既不进 {@code sendFailed}（没走到逐条补发）、也不会进
+   * {@code lateCorrectionExhausted}（没跑到收尾自检），历史上会被 {@code logThrottled} 悄悄吞掉。
+   * 正常恒为 0；持续非 0 说明交付链路上有异常，需要看日志。
+   */
+  private final AtomicLong lateCorrectionAborted = new AtomicLong();
+  /**
+   * 有序交付能力不可用（回声标记 / 随包 post-listener 发不出去）时置位。
+   *
+   * <p>置位后<b>不再延迟</b>：{@code onPacketSending} 从源头直通原始方块更新（既不取消也不缓冲），
+   * 已缓冲的那批由 {@link #scheduleFlushAll()} 立即交付——「宁可少合并，绝不让已取消的原包丢掉或被旧值覆盖」。
+   */
+  private final AtomicBoolean orderingUnavailable = new AtomicBoolean();
   /** 「位置快照不可用 → 近身判定一律立即放行」的一次性提示闸。 */
   private final AtomicBoolean snapshotFailOpenNoticed = new AtomicBoolean();
   /**
@@ -937,11 +1147,16 @@ public final class BlockChangeMerger extends PacketAdapter implements Listener {
     List<List<Update<WrappedBlockData>>> clusters = List.of();
     Set<Coord> passed = Set.of();
     Set<Coord> passedSealed = null;
+    LateWrites<WrappedBlockData> lateLog = null;
     boolean redeem = false;
     boolean clustersDeferred = false;
     String currentWorld = null;
     try {
       synchronized (target) {
+        // 同 flushInternal：登记簿先于 flushed 置位发布（顺序不可换，见那里的说明）。
+        if (target.cancelledPackets > 0) {
+          lateLog = lateWrites.begin(target.uuid, target.context);
+        }
         // 与 flush 共用同一个「恰好处理一次」闸：谁先拿到 flushed 谁负责，另一方成 no-op
         if (!target.flushed.compareAndSet(false, true)) {
           return;
@@ -981,7 +1196,7 @@ public final class BlockChangeMerger extends PacketAdapter implements Listener {
         recordTrace(BlockUpdateTrace.Decision.REDEEM, target.worldName(), clusters, buffered, 0, 0, 0,
             "补发 " + cancelled + " 个原包；来源 " + source + "；缓冲世界 " + target.worldName()
                 + " = 当前世界 " + currentWorld);
-        deliver(target.uuid, target.connection, target.context, clusters, passed, cancelled);
+        deliver(target.uuid, target.connection, target.context, clusters, passed, cancelled, lateLog);
         return;
       }
       stats.discarded(source, cancelled);
@@ -990,6 +1205,13 @@ public final class BlockChangeMerger extends PacketAdapter implements Listener {
               + " ≠ 当前世界 " + currentWorld + "（旧世界区块将整列重建）");
     } catch (Throwable throwable) {
       logThrottled(throwable);
+      if (lateLog != null && cancelled > 0) {
+        lateCorrectionAborted.incrementAndGet();
+      }
+    } finally {
+      if (lateLog != null) {
+        lateWrites.finish(target.uuid, lateLog);
+      }
     }
   }
 
@@ -1176,21 +1398,21 @@ public final class BlockChangeMerger extends PacketAdapter implements Listener {
   }
 
   /** 记录「这些绝对坐标已有新态下发」（快速路径用，不经过 {@code Update} 列表）。 */
-  private void rememberDeliveredCoords(UUID playerId, WorldContext context, int[] coordinates,
-      int count) {
+  private void rememberDeliveredCoords(PacketEvent event, UUID playerId, WorldContext context,
+      int[] coordinates, int count) {
     Pending target = pending.get(playerId);
-    if (target == null) {
-      return;
-    }
-    synchronized (target) {
-      if (!sameWorldGeneration(target, context)) {
-        return;
-      }
-      int usable = Math.min(count, coordinates.length / 3);
-      for (int i = 0; i < usable; i++) {
-        target.rememberPass(coordinates[i * 3], coordinates[i * 3 + 1], coordinates[i * 3 + 2]);
+    if (target != null) {
+      synchronized (target) {
+        if (sameWorldGeneration(target, context)) {
+          int usable = Math.min(count, coordinates.length / 3);
+          for (int i = 0; i < usable; i++) {
+            target.rememberPass(coordinates[i * 3], coordinates[i * 3 + 1], coordinates[i * 3 + 2]);
+          }
+        }
       }
     }
+    // 与 ① 不是二选一：在途批次可能正在写出（见 rememberDelivered 的说明）
+    recordLateDelivery(event, playerId, context);
   }
 
   /**
@@ -1200,29 +1422,271 @@ public final class BlockChangeMerger extends PacketAdapter implements Listener {
    * 等着冲刷；不登记「这些坐标已有新态下发」，窗口末的旧值就会把刚下发的新态盖回去——正是
    * {@code passed} 这张表存在的理由。旧实现只在「快照可用」的两条路径登记，未知/冲突路径会漏记。
    *
-   * <p><b>只在确有待发缓冲时解析坐标</b>：没有缓冲就没有可覆盖的旧态，没必要为一次 fail-open 分配
-   * 坐标数组（这条路径通常只持续一两个 tick）。
+   * <p><b>只在确有旧态可覆盖时解析坐标</b>：既没有待发缓冲、也没有在途批次时，没有可被旧值覆盖的条目，
+   * 没必要为一次 fail-open 分配坐标数组（这条路径通常只持续一两个 tick）。
    */
   private void rememberDeliveredOnUnverified(PacketEvent event, WorldContext context) {
     Player player = event.getPlayer();
     if (player == null) {
       return;
     }
-    Pending target = pending.get(player.getUniqueId());
-    if (target == null) {
+    // 既没有待发缓冲、也没有在途批次：没有可被旧值覆盖的旧态，不必为一次 fail-open 解析坐标数组。
+    if (pending.get(player.getUniqueId()) == null && lateWrites.isEmpty()) {
       return;
-    }
-    synchronized (target) {
-      if (!sameWorldGeneration(target, context)) {
-        // 缓冲属于另一代世界（切维 / 重连）：不记标记，也不会冲刷进当前世界
-        return;
-      }
     }
     int[] coordinates = positionsOnly(event.getPacketType(), event.getPacket());
     if (coordinates == null || coordinates.length < 3) {
       return;
     }
-    rememberDeliveredCoords(player.getUniqueId(), context, coordinates, coordinates.length / 3);
+    rememberDeliveredCoords(event, player.getUniqueId(), context, coordinates, coordinates.length / 3);
+  }
+
+  /**
+   * 直发路径的<b>迟到登记</b>（只有坐标、值需要时现解析）。
+   *
+   * <p>只有确实存在在途批次时才解析整包：绝大多数直发包既没有待发缓冲、也没有在途批次，这里只是一次
+   * {@code isEmpty} 读就返回，不分配、不加锁。解析失败（结构不符）就放弃登记——下一次直发还会再来。
+   */
+  private void recordLateDelivery(PacketEvent event, UUID playerId, WorldContext context) {
+    if (context == null || lateWrites.isEmpty()) {
+      return;
+    }
+    List<Update<WrappedBlockData>> updates = readUpdates(event.getPacketType(), event.getPacket());
+    if (updates == null || updates.isEmpty()) {
+      return;
+    }
+    lateWrites.record(playerId, context, updates);
+  }
+
+  /**
+   * 交付完成后补正：本批写出的坐标里，凡在「已封存、尚未写出」这段窗口内被<b>直接下发</b>过的，
+   * 客户端此刻可能停在旧态（本批写出晚于那次直发）。这里按直发时的最新值再写一次。
+   *
+   * <p><b>为什么必须补</b>：直发的是最新态、本批是旧态；该格若此后再无更新，客户端会<b>永久</b>停在
+   * 旧方块上（挖不掉的假方块），不是一帧抖动。见 {@link LateWrites} 里对窗口与封闭性的说明。
+   *
+   * <p><b>收敛方式（每坐标版本 + 末尾校正）</b>：
+   * <ol>
+   *   <li>每个坐标各自记「本批已经写到第几版」（{@code written}），从不共用全局进度：一个坐标推进
+   *       不会把另一个坐标的待补版本跳过去（全局 floor 的旧设计会漏）；</li>
+   *   <li>每一轮只写「版本高于已写版本」的坐标；补写期间新到的直发会抬高版本，于是下一轮自然接上；</li>
+   *   <li>轮次用尽后再做<b>一次</b>收尾校正（「最后一格校正」）：只针对仍在变化的坐标再写最后一次，
+   *       保证不会以旧值收尾；随后做一次自检，若仍有更新说明该格正被高频直发持续覆盖，计数并留痕
+   *       （此时直发本身的写出必然晚于本次收尾，终态仍是最新态）。</li>
+   * </ol>
+   *
+   * <p><b>为什么不自我递归、也不自记账</b>：补正包走 {@code sendSection(..., echo=true)} →
+   * {@code sendServerPacket(player, packet, ReplayPackets.marker(type), false)}。
+   * <ul>
+   *   <li>本类监听器是 {@code NORMAL}，而 {@code filters=false} 只跳过 MONITOR <b>以下</b>的过滤器
+   *       （ProtocolLib 接口注释原文：{@code whether or not to invoke any packet filters below
+   *       ListenerPriority.MONITOR}），因此本类看不到自己发出的包 → 不自我递归；</li>
+   *   <li>MONITOR 观察者仍会看到，但补正包带着回声标记：{@code observeUpdatesWithoutRevealer} 按身份
+   *       早退，不把补正坐标记进 {@code ChunkChangeJournal} → <b>不自记账</b>（否则会抬高修订号、
+   *       引发对同一格的再次补发）。</li>
+   * </ul>
+   */
+  private void correctLateDeliveries(Player player, UUID playerId,
+      PlayerPositionSnapshots.Session connection, WorldContext pinned,
+      List<List<Update<WrappedBlockData>>> survivors, LateWrites<WrappedBlockData> lateLog) {
+    if (lateLog == null || lateLog.size() == 0) {
+      return;
+    }
+    Map<Coord, Long> written = new LinkedHashMap<>();
+    long deadline = System.nanoTime() + LATE_CORRECTION_BUDGET_NANOS;
+    for (int round = 0; round < LATE_CORRECTION_ROUNDS && System.nanoTime() < deadline; round++) {
+      if (!stillDeliverable(playerId, connection, pinned)) {
+        // 已证明换代/换世界：这批坐标不该再画进新世界（与 deliver 的送出前复核同一张判定表）
+        return;
+      }
+      LatePlan<WrappedBlockData> plan = planLateCorrections(survivors, lateLog, written);
+      if (plan.entries().isEmpty()) {
+        return; // 已收敛：没有任何坐标还有更新的直发
+      }
+      sendLatePlan(player, playerId, connection, pinned, lateLog, plan, true);
+      written.putAll(plan.written());
+    }
+    // 轮次用尽：最后一次收尾校正，绝不把「还有更新没写」留在旧值上收工
+    if (stillDeliverable(playerId, connection, pinned)) {
+      LatePlan<WrappedBlockData> tail = planLateCorrections(survivors, lateLog, written);
+      if (!tail.entries().isEmpty()) {
+        sendLatePlan(player, playerId, connection, pinned, lateLog, tail, true);
+        written.putAll(tail.written());
+      }
+    }
+    if (lateLog.hasNewerThan(survivors, written)) {
+      // 收尾之后仍有更新：该格正被高频直发反复覆盖。这些更新的<b>登记</b>晚于本轮读取，因此只有两种归宿：
+      // ① 写出也晚于本次收尾（常见）→ 终态就是最新态；② 写出恰好落在「本轮读取 → 本次写出」之间 →
+      // 客户端会落后一版。要彻底消除 ② 需要一个与直发共享的写出顺序（同一连接上的唯一写出序列），
+      // 本插件没有这个 seam（见报告）。这里只计数，供诊断区分「正常收敛」与「热点格」。
+      lateCorrectionExhausted.incrementAndGet();
+    }
+  }
+
+  /**
+   * 把一轮补正计划按 section 分组写出（每条独立兜底，失败计入既有 sendFailed 口径）。
+   *
+   * <p>{@code probeTail=true} 时给<b>最后一个</b> section 包挂上写出后复核：只针对该包写出的那几个坐标
+   * 再读一次版本（不重扫整批、不再挂回调），有更新就补一次。回调没到达时退化为「只有收尾校正」，
+   * 不会比不挂更差。
+   */
+  private void sendLatePlan(Player player, UUID playerId, PlayerPositionSnapshots.Session connection,
+      WorldContext pinned, LateWrites<WrappedBlockData> lateLog, LatePlan<WrappedBlockData> plan,
+      boolean probeTail) {
+    Map<SectionKey, List<Update<WrappedBlockData>>> bySection = new LinkedHashMap<>();
+    for (Map.Entry<Coord, LateWrites.Delivery<WrappedBlockData>> entry : plan.entries().entrySet()) {
+      Coord coord = entry.getKey();
+      bySection.computeIfAbsent(new SectionKey(coord.x() >> 4, coord.y() >> 4, coord.z() >> 4),
+          ignored -> new ArrayList<>())
+          .add(new Update<>(coord.x(), coord.y(), coord.z(), entry.getValue().data()));
+    }
+    int remaining = bySection.size();
+    for (Map.Entry<SectionKey, List<Update<WrappedBlockData>>> section : bySection.entrySet()) {
+      List<Update<WrappedBlockData>> blocks = section.getValue();
+      PacketPostListener post = probeTail && --remaining == 0
+          ? new TailOrderProbe(player, playerId, connection, pinned, blocks, plan.written(), lateLog)
+          : null;
+      if (!sendSection(player, section.getKey(), blocks, true, post)) {
+        // 补正包写不出去 = 该格客户端停在旧态（真实丢失），按既有口径计入发送失败
+        stats.sendFailed.add(blocks.size());
+        trace.record(BlockUpdateTrace.Decision.VERIFY_FAIL, null, true, blocks.size(),
+            blocks.get(0).x(), blocks.get(0).y(), blocks.get(0).z(),
+            "迟到直发补正包构造失败，这些坐标仍停在旧态");
+      }
+    }
+    lateCorrections.incrementAndGet();
+  }
+
+  /**
+   * 随包写出后复核：<b>只针对本包写出的那几个坐标</b>再读一次版本，有更新就补一次（不再挂回调）。
+   *
+   * <p><b>不假设时序</b>：回调是否到达、在哪个线程到达都由 ProtocolLib/Netty 决定，这里不据此做任何
+   * 逻辑分叉——到达就先作一次有界复核并最多补一个包；不到达就保持收尾校正的结果。异常一律吞掉：
+   * 抛出会打断同一个 {@code NetworkMarker} 上其它插件的排队包。
+   */
+  private final class TailOrderProbe extends PacketPostAdapter {
+
+    private final Player player;
+    private final UUID playerId;
+    private final PlayerPositionSnapshots.Session connection;
+    private final WorldContext pinned;
+    private final List<Update<WrappedBlockData>> written;
+    private final Map<Coord, Long> versions;
+    private final LateWrites<WrappedBlockData> lateLog;
+
+    private TailOrderProbe(Player player, UUID playerId, PlayerPositionSnapshots.Session connection,
+        WorldContext pinned, List<Update<WrappedBlockData>> written, Map<Coord, Long> versions,
+        LateWrites<WrappedBlockData> lateLog) {
+      super(plugin);
+      this.player = player;
+      this.playerId = playerId;
+      this.connection = connection;
+      this.pinned = pinned;
+      this.written = written;
+      this.versions = versions;
+      this.lateLog = lateLog;
+    }
+
+    @Override
+    public void onPostEvent(PacketEvent event) {
+      try {
+        orderedPostWrites.incrementAndGet();
+        if (!stillDeliverable(playerId, connection, pinned)) {
+          return;
+        }
+        LatePlan<WrappedBlockData> recheck = planLateCorrections(List.of(written), lateLog,
+            new LinkedHashMap<>(versions));
+        if (recheck.entries().isEmpty()) {
+          return;
+        }
+        // 只补一次，且不挂回调：不会形成补发链
+        sendLatePlan(player, playerId, connection, pinned, lateLog, recheck, false);
+      } catch (Throwable ignored) {
+        // 写出后复核绝不允许把异常抛回注入器
+      }
+    }
+  }
+
+  /** 一轮补正计划：坐标 → 最新直发值 + 本轮每个坐标写到的版本（下一轮据此判断是否还有更新）。 */
+  record LatePlan<T>(Map<Coord, LateWrites.Delivery<T>> entries, Map<Coord, Long> written) {
+  }
+
+  /**
+   * 纯逻辑（无 Bukkit、无发包）：本轮要补的坐标 = 「本批写出过的坐标」∩「版本高于该坐标已写版本的直发」。
+   *
+   * <p>{@code written} 按<b>坐标</b>记进度，因此不存在「一个坐标推进把另一个坐标的待补版本跳过」。
+   *
+   * @param survivors 本批<b>实际写出</b>的簇（没写出去的坐标不需要补，也就不会误导客户端）
+   * @param lateLog   本批的在途登记簿
+   * @param written   每个坐标已经写到的版本（缺省视为 0，即封存时的旧值）
+   */
+  static <T> LatePlan<T> planLateCorrections(List<List<Update<T>>> survivors,
+      LateWrites<T> lateLog, Map<Coord, Long> written) {
+    Map<Coord, LateWrites.Delivery<T>> entries = new LinkedHashMap<>();
+    Map<Coord, Long> progressed = new LinkedHashMap<>();
+    for (List<Update<T>> cluster : survivors) {
+      for (Update<T> update : cluster) {
+        Coord coord = new Coord(update.x(), update.y(), update.z());
+        Long floor = written.get(coord);
+        LateWrites.Delivery<T> delivery = lateLog.newest(coord, floor == null ? 0L : floor);
+        if (delivery == null) {
+          continue;
+        }
+        entries.put(coord, delivery);
+        progressed.put(coord, delivery.version());
+      }
+    }
+    return new LatePlan<>(entries, progressed);
+  }
+
+  /**
+   * 送出前可交付性复核：连接未换代，且两份来源没有一致地证明换了世界。
+   *
+   * <p>补正在本批写出之后还可能继续若干轮，期间玩家完全可能切维/重连：此时把旧世界的坐标补进去就是
+   * 鬼影方块。判据复用 {@code deliver} 的同一张表（连接身份 + {@link FlushWorld#classify}），
+   * 绝不单侧猜测。
+   */
+  private boolean stillDeliverable(UUID playerId, PlayerPositionSnapshots.Session connection,
+      WorldContext pinned) {
+    PlayerPositionSnapshots.Session current = positions.session(playerId);
+    if (connection != null && current != connection) {
+      return false;
+    }
+    return stillSameWorld(playerId, pinned);
+  }
+
+  /** 异步派发一次全量交付（能力闸置位后用：让已缓冲的原包立刻离开本模块）。 */
+  private void scheduleFlushAll() {
+    try {
+      flusher.execute(this::flushAll);
+    } catch (Throwable rejected) {
+      flushAll();
+    }
+  }
+
+  /** 已封存批次因异常中止交付/补正的次数（正常恒为 0）。 */
+  long lateCorrectionAborted() {
+    return lateCorrectionAborted.get();
+  }
+
+  /** 随包 post-listener 实际到达次数：发布门槛要求真机验收时 > 0（证明写出后复核这条路活着）。 */
+  long orderedPostWrites() {
+    return orderedPostWrites.get();
+  }
+
+  /** 有序交付能力是否已判定不可用；为 true 时该连接已改为直通，不再延迟。 */
+  boolean orderingUnavailable() {
+    return orderingUnavailable.get();
+  }
+
+  /** 迟到直发补正累计轮次（诊断 / 用例）。 */
+  long lateCorrections() {
+    return lateCorrections.get();
+  }
+
+  /** 补正轮次用尽仍有新增的累计次数（诊断 / 用例）。 */
+  long lateCorrectionExhausted() {
+    return lateCorrectionExhausted.get();
   }
 
   /**
@@ -1239,6 +1703,23 @@ public final class BlockChangeMerger extends PacketAdapter implements Listener {
     Player player = event.getPlayer();
     // 统一走直通名单：只读并发集合，封包线程不触碰 Bukkit 权限 API（名单仅由登录/退出与启用快照维护，无周期刷新）
     if (player == null || BypassRegistry.isBypassedNow(player.getUniqueId())) {
+      return;
+    }
+    // 补发包身份闸：本插件自己构造并登记的定向补发包（ReplayPacketSender）是这些坐标的<b>最终态</b>。
+    // 两条硬理由：① 延迟它等于让旧态多显示一个窗口；② 一旦并进 merged 包，包对象身份就丢了，
+    // 上游（proximity 关闭时的 MONITOR 观察器）会把补发坐标重新登记成世界变更（task-53 的 bug）。
+    // 因此必须在<b>任何入缓冲路径之前</b>直通——包括坐标数 < MULTI_BLOCK_BATCH_THRESHOLD 的小补发包，
+    // 它们最容易被窗口吃掉。判定按随包标记（一次 instanceof，无共享状态、无淘汰、无锁）。
+    // 直通之余仍要作废旧态：缓冲里/在途批次里同坐标的旧值不得把补发包刚写下的最终态盖回去。
+    if (orderingUnavailable.get()) {
+      // 有序交付能力不可用（随包写出复核发不出去）：对该连接从源头直通——不延迟、不取消原包。
+      // 已缓冲的那批由 orderingUnavailable 置位时的 flushAll 交付，绝不留下已取消却没发出去的包。
+      stats.blockChangesPassed.increment();
+      return;
+    }
+    if (ReplayPackets.isReplay(event)) {
+      rememberDeliveredOnUnverified(event, PlayerWorldIndex.context(player.getUniqueId()));
+      stats.blockChangesPassed.increment();
       return;
     }
     // 世界上下文只查一次：后续打标、黑名单与冲刷判定都用同一份不可变快照（PlayerWorldIndex 是事件驱动）。
@@ -1299,7 +1780,7 @@ public final class BlockChangeMerger extends PacketAdapter implements Listener {
           return;
         }
         if (section != null) {
-          rememberDeliveredCoords(player.getUniqueId(), context, section, coordShorts);
+          rememberDeliveredCoords(event, player.getUniqueId(), context, section, coordShorts);
           stats.blockChangesPassed.increment();
           return;
         }
@@ -1313,7 +1794,7 @@ public final class BlockChangeMerger extends PacketAdapter implements Listener {
     if (quickCoordinates != null) {
       int quickCount = quickCoordinates.length / 3;
       if (shouldPassThroughImmediately(snapshot, quickCoordinates, quickCount)) {
-        rememberDeliveredCoords(player.getUniqueId(), context, quickCoordinates, quickCount);
+        rememberDeliveredCoords(event, player.getUniqueId(), context, quickCoordinates, quickCount);
         stats.blockChangesPassed.increment();
         recordTracePass(worldName, event.getPacketType() == PacketType.Play.Server.MULTI_BLOCK_CHANGE,
             quickCoordinates, quickCount);
@@ -1450,24 +1931,27 @@ public final class BlockChangeMerger extends PacketAdapter implements Listener {
    * 缓冲循环会立即撤销该标记（见 {@code onPacketSending} 的 {@code passed.remove}），
    * 因此不会误删更新后的新态。
    *
-   * <p>只在已有待发缓冲时记录：没有缓冲就不可能有会被旧态覆盖的条目。与 {@code flush}
-   * 共用同一把锁，保证「记录」与「冲刷时读取」不交错。
+   * <p><b>两个去处，不是二选一</b>：① 活跃缓冲的 {@code passed}（下一次交付时剔除同坐标旧态）；
+   * ② <b>所有在途批次的登记簿</b>（{@link LateWrites}）——新的 Pending 已经建立时，上一条批次可能正在
+   * 写出，它同样必须知道这笔更新，否则旧值会最后到达。与 {@code flush} 共用同一把锁，保证 ① 的记录
+   * 与冲刷时的读取不交错；② 是无锁并发表，按坐标原子递增版本。
    */
   private void rememberDelivered(UUID playerId, WorldContext context,
       List<Update<WrappedBlockData>> updates) {
+    // ① 活跃缓冲（新窗口）：记进 passed，下一次交付时把同坐标的旧态剔除
     Pending target = pending.get(playerId);
-    if (target == null) {
-      return;
-    }
-    synchronized (target) {
-      if (!sameWorldGeneration(target, context)) {
-        // 窗口已冲刷 / 世界已换代：缓冲内容已定型或不属于这一代（本次记录再无处生效），跳过
-        return;
-      }
-      for (Update<WrappedBlockData> update : updates) {
-        target.rememberPass(update.x(), update.y(), update.z());
+    if (target != null) {
+      synchronized (target) {
+        if (sameWorldGeneration(target, context)) {
+          for (Update<WrappedBlockData> update : updates) {
+            target.rememberPass(update.x(), update.y(), update.z());
+          }
+        }
       }
     }
+    // ② 在途批次（旧窗口）：与 ① 不是二选一——新的 Pending 已经建立时，上一条批次可能<b>正在写出</b>，
+    // 它同样必须知道这笔更新，否则旧值会最后到达（新窗口的 passed 救不了已摘表的旧批）。
+    lateWrites.record(playerId, context, updates);
   }
 
   /**
@@ -1481,24 +1965,25 @@ public final class BlockChangeMerger extends PacketAdapter implements Listener {
    * <p>上限闸与 {@link #rememberDelivered} 同口径：超限即整体清空（最多让窗口到期时把某个坐标的旧态再下发
    * 一次，不影响正确性）。与 {@code flush} 共用 {@code synchronized(target)}。
    */
-  private void rememberDeliveredCoords(UUID playerId, WorldContext context, BlockPosition section,
-      short[] positions) {
+  private void rememberDeliveredCoords(PacketEvent event, UUID playerId, WorldContext context,
+      BlockPosition section, short[] positions) {
     Pending target = pending.get(playerId);
-    if (target == null) {
-      return;
-    }
-    synchronized (target) {
-      if (!sameWorldGeneration(target, context)) {
-        return;
+    if (target != null) {
+      synchronized (target) {
+        if (sameWorldGeneration(target, context)) {
+          int baseX = section.getX() << 4;
+          int baseY = section.getY() << 4;
+          int baseZ = section.getZ() << 4;
+          for (short packed : positions) {
+            int raw = SectionCoords.unsigned(packed);
+            target.rememberPass(baseX + SectionCoords.x(raw), baseY + SectionCoords.y(raw),
+                baseZ + SectionCoords.z(raw));
+          }
+        }
       }
-      int baseX = section.getX() << 4;
-      int baseY = section.getY() << 4;
-      int baseZ = section.getZ() << 4;
-      for (short packed : positions) {
-        int raw = SectionCoords.unsigned(packed);
-        target.rememberPass(baseX + SectionCoords.x(raw), baseY + SectionCoords.y(raw), baseZ + SectionCoords.z(raw));
-      }
     }
+    // 与 ① 不是二选一：在途批次可能正在写出（见 rememberDelivered 的说明）
+    recordLateDelivery(event, playerId, context);
   }
 
   /**
@@ -1532,6 +2017,7 @@ public final class BlockChangeMerger extends PacketAdapter implements Listener {
    */
   private boolean flushInternal(Pending target) {
     List<List<Update<WrappedBlockData>>> clusters = List.of();
+    LateWrites<WrappedBlockData> lateLog = null;
     Set<Coord> passed = Set.of();
     int cancelled = 0;
     int discarded = 0;
@@ -1544,6 +2030,13 @@ public final class BlockChangeMerger extends PacketAdapter implements Listener {
     ScheduledFuture<?> timer = null;
     try {
       synchronized (target) {
+        // 登记簿必须在 flushed 置位<b>之前</b>发布（仍在锁内，顺序不可换）：置位之后封包线程一律不再
+        // 往缓冲记账（sameWorldGeneration 见 flushed 直接返回 false），转而在「已封存」分支登记到本簿；
+        // 两者以这次 CAS 为分界，中间不留记账真空。CAS 是 volatile 写，与上面的 CHM 发布构成
+        // happens-before：读到 flushed=true 的直发一定能看到这本登记簿。
+        if (target.cancelledPackets > 0) {
+          lateLog = lateWrites.begin(target.uuid, target.context);
+        }
         // 「是否已冲刷」与缓冲读写共用同一把锁，保证不会边冲刷边追加
         if (!target.flushed.compareAndSet(false, true)) {
           return false;
@@ -1632,9 +2125,18 @@ public final class BlockChangeMerger extends PacketAdapter implements Listener {
               "世界未知（索引或快照缺失/心跳过期），已按不丢处理");
         }
       }
-      deliver(target.uuid, target.connection, target.context, clusters, passed, cancelled);
+      deliver(target.uuid, target.connection, target.context, clusters, passed, cancelled, lateLog);
     } catch (Throwable throwable) {
       logThrottled(throwable);
+      if (lateLog != null && cancelled > 0) {
+        // 已封存且有实包，却在交付/补正前中止：单列计数（否则这类中止只有一行日志）
+        lateCorrectionAborted.incrementAndGet();
+      }
+    } finally {
+      if (lateLog != null) {
+        // 交付完成（或本批被丢弃 / 异常）后摘掉登记簿：此后同格直发都是最终态，不需要再补正。
+        lateWrites.finish(target.uuid, lateLog);
+      }
     }
     return true;
   }
@@ -1646,7 +2148,8 @@ public final class BlockChangeMerger extends PacketAdapter implements Listener {
    * 合并包成功即交付；失败则按 section 逐条重发同样的更新（幂等），绝不因合并链路故障而丢方块更新。
    */
   private void deliver(UUID playerId, PlayerPositionSnapshots.Session connection, WorldContext pinned,
-      List<List<Update<WrappedBlockData>>> clusters, Set<Coord> passed, int cancelled) {
+      List<List<Update<WrappedBlockData>>> clusters, Set<Coord> passed, int cancelled,
+      LateWrites<WrappedBlockData> lateLog) {
     Player player;
     try {
       player = Bukkit.getPlayer(playerId);
@@ -1707,6 +2210,8 @@ public final class BlockChangeMerger extends PacketAdapter implements Listener {
     if (trySendMerged(player, survivors)) {
       stats.blockMergeBatches.increment();
       stats.blockChangesMerged.add(cancelled);
+      // 本批写完了：把「写之前就已直发」的同格最新值补一帧（见 LateWrites 的封闭性说明）
+      correctLateDeliveries(player, playerId, connection, pinned, survivors, lateLog);
       return;
     }
     // 合并包构造/发送失败：逐条补发。原包入缓冲时已取消，这里必须把变更交付出去（幂等重发）。
@@ -1731,6 +2236,8 @@ public final class BlockChangeMerger extends PacketAdapter implements Listener {
             + " 条未发出（这些方块更新已丢失，客户端会停在旧方块上）");
       }
     }
+    // 校验失败 → 逐条补发这条路径同样已经把旧值写了出去，补正不能漏
+    correctLateDeliveries(player, playerId, connection, pinned, survivors, lateLog);
   }
 
   /**
@@ -1912,6 +2419,24 @@ public final class BlockChangeMerger extends PacketAdapter implements Listener {
 
   /** 发送单个 section 的合并结果：多条走 MULTI_BLOCK_CHANGE，单条走 BLOCK_CHANGE。 */
   private boolean sendSection(Player player, SectionKey section, List<Update<WrappedBlockData>> blocks) {
+    return sendSection(player, section, blocks, false, null);
+  }
+
+  /**
+   * 同上，但可声明本包是<b>回声</b>（只把已经直发过的状态再声明一次，不是新的世界变更）。
+   *
+   * <p><b>为什么必须声明</b>：{@code sendServerPacket(..., false)} 只跳过 MONITOR <b>以下</b>的过滤器
+   * （ProtocolLib 的接口注释口径），MONITOR 观察者仍会看到这个包。本插件的 MONITOR 观察器在「显形未启用」
+   * 时是唯一的记账入口（{@code ProtocolLibAsyncListener#observeUpdatesWithoutRevealer}），它会把未标记的
+   * 方块包记进 {@code ChunkChangeJournal}：补正包若被这样记一次，就会抬高该坐标的修订号，下一次区块写出
+   * 又定向补发同一格——即「自记账」。用 {@link ReplayPackets#marker} 随包标记后，那条分支按身份早退
+   * （与区块补发包同一套口径，不新增标记机制）。
+   *
+   * <p>语义上这也正确：补正包携带的状态<b>已经</b>由直发路径下发过，而那次直发本身按真实变更记过账，
+   * 再记一次只会重复抬高修订号。
+   */
+  private boolean sendSection(Player player, SectionKey section, List<Update<WrappedBlockData>> blocks,
+      boolean echo, PacketPostListener postListener) {
     PacketContainer packet;
     if (blocks.size() == 1) {
       Update<WrappedBlockData> only = blocks.get(0);
@@ -1975,8 +2500,30 @@ public final class BlockChangeMerger extends PacketAdapter implements Listener {
       }
     }
 
-    // filters=false：合并包由本模块自行发出，不能再触发（本插件的）监听器，否则会自我递归
-    protocolManager.sendServerPacket(player, packet, false);
+    // filters=false：合并包由本模块自行发出，不能再触发 MONITOR 以下的监听器（含本类），否则会自我递归。
+    // MONITOR 观察者仍会看到——补正包（echo）随包标记，让它按「回声」早退，避免把补正记成世界变更。
+    if (echo) {
+      try {
+        NetworkMarker marker = ReplayPackets.marker(packet.getType());
+        if (postListener != null) {
+          // 随包挂写出后复核：ProtocolLib 在写出完成时回调（5.x 的 invokePostEvent 在写出 runnable 内）。
+          // 这里<b>不假设</b>它一定到达、也不假设一定在 event loop 上：到达就多一次有界复核，不到达
+          // 就退化成「只有收尾校正」——两种情况都不会比不挂更差。
+          marker.addPostListener(postListener);
+        }
+        protocolManager.sendServerPacket(player, packet, marker, false);
+      } catch (Throwable throwable) {
+        // 有序交付能力不可用：对该连接改为「从源头直通」，已缓冲的立刻交付（绝不留下已取消的原包）
+        if (orderingUnavailable.compareAndSet(false, true)) {
+          plugin.getLogger().warning("方块变更合并：随包写出复核不可用（" + throwable
+              + "），对该连接改为直通原始方块更新（不再延迟、不再取消原包）");
+          scheduleFlushAll();
+        }
+        protocolManager.sendServerPacket(player, packet, false);
+      }
+    } else {
+      protocolManager.sendServerPacket(player, packet, false);
+    }
     return true;
   }
 
