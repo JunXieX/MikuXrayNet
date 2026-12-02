@@ -449,6 +449,28 @@ public final class AntiXrayRuntime {
   }
 
   /**
+   * 注销入站挖掘空气纠正器（<b>只在真正停机/停用时</b>调用）。
+   *
+   * <p>与 {@link #stopProximity()} 分开是独审结论：关闭显形、热重载、显形装配失败都会停显形，但那三种情况下
+   * 纠正器必须<b>继续工作</b>（它不依赖伪装索引，事故本身就是普通沙）。把它绑在显形停用上，等于
+   * 「一关预显，幽灵方块又回来」。
+   *
+   * <p>先置空字段再停：重复调用是空操作，且热重载新装配不会拿到正在停的实例。
+   */
+  private void stopDigAirCorrector() {
+    DigAirCorrector corrector = digAirCorrector;
+    digAirCorrector = null;
+    if (corrector == null) {
+      return;
+    }
+    try {
+      corrector.stop();
+    } catch (Throwable throwable) {
+      logger.log(Level.WARNING, "停用挖掘空气格纠正失败（已忽略）", throwable);
+    }
+  }
+
+  /**
    * 停用邻近显形。
    *
    * @param clearIndexes 是否同时清空<b>与改写链路共享</b>的伪装索引 / 已显形集合。
@@ -457,16 +479,9 @@ public final class AntiXrayRuntime {
    *                     索引只在区块下发时写入，清空会让已加载区块的伪装坐标永久失联）。
    */
   private void stopProximity(boolean clearIndexes) {
-    // 纠正器不依赖显形器：先注销它的入站监听，停用后不会再有新任务投递，再停下面的显形链。
-    if (digAirCorrector != null) {
-      DigAirCorrector corrector = digAirCorrector;
-      digAirCorrector = null;
-      try {
-        corrector.stop();
-      } catch (Throwable throwable) {
-        logger.log(Level.WARNING, "停用挖掘空气格纠正失败（已忽略，继续停显形）", throwable);
-      }
-    }
+    // <b>刻意不在这里停空气纠正器</b>：关显形、热重载、显形装配失败都会走到本方法，而纠正器与显形开关无关
+    // （事故是普通沙，空气格不在伪装索引里）。在此停它会让「关掉显形」顺手把纠正也关掉——真机表现就是
+    // 「一关预显，幽灵方块又回来了」。它的注销只在真正停机时做（见 stopForDisable → stopDigAirCorrector）。
     // 先摘「区块包放行后」回调：它持有 revealer 的实例引用，必须早于 revealer 停用清掉，
     // 否则停用后仍可能有在途区块包的回调把已停用的 revealer 唤醒（stop() 的闸门虽能兜住，但没必要留引用）。
     if (protocolLibHook != null) {
@@ -590,7 +605,7 @@ public final class AntiXrayRuntime {
 
   /**
    * 停机：按固定顺序释放反矿透侧全部资源（顺序由主类 onDisable 的既有纪律决定，不得调整）：
-   * 注销封包拦截 → 停邻近显形 → 关磁盘缓存 → 关工作池 → 停直通名单。
+   * 注销封包拦截 → 注销空气纠正 → 停邻近显形 → 关磁盘缓存 → 关工作池 → 停直通名单。
    */
   void stopForDisable() {
     if (protocolLibHook != null) {
@@ -598,6 +613,8 @@ public final class AntiXrayRuntime {
       protocolLibHook.unregister();
       protocolLibHook = null;
     }
+    // 空气纠正器独立于显形：先精确注销它的入站监听，之后就再也不会有新任务被投递给已停用的实例。
+    stopDigAirCorrector();
     // 最后停邻近显形：撤销巡检任务、注销变更注销监听并清空索引，不留副作用
     stopProximity();
     // 方块补丁监听同样先注销：之后不再有位图写入（此时遮挡位图仍会被下面的 clear 清空）

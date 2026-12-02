@@ -167,6 +167,64 @@ class AirCorrectionWiringTest {
         "两类入站包都必须注册");
   }
 
+  /**
+   * <b>独审 P1 回归</b>：停显形不得顺手停空气纠正。
+   *
+   * <p>关显形、热重载、显形装配失败都会走 {@code stopProximity}；纠正器与显形开关无关（事故是普通沙），
+   * 绑在那里就会出现「一关预显，幽灵方块又回来」。它的注销只能在真正停机路径上。
+   */
+  @Test
+  void correctorIsOnlyStoppedByTheRealTeardown() throws IOException {
+    String runtime = read("AntiXrayRuntime.java");
+    int stopProximity = runtime.indexOf("private void stopProximity(boolean clearIndexes) {");
+    int closeDiskCache = runtime.indexOf("private void closeDiskCache() {");
+    assertTrue(stopProximity > 0 && closeDiskCache > stopProximity, "用例锚点失效");
+    assertFalse(runtime.substring(stopProximity, closeDiskCache).contains("digAirCorrector"),
+        "stopProximity 不得引用纠正器（关显形/热重载/装配失败都会走这里）");
+    int disable = runtime.indexOf("void stopForDisable() {");
+    int restart = runtime.indexOf("void restartProximity() {");
+    assertTrue(disable > 0 && restart > disable, "用例锚点失效");
+    assertTrue(runtime.substring(disable, restart).contains("stopDigAirCorrector()"),
+        "真正停机必须注销纠正器");
+    assertTrue(runtime.contains("private void stopDigAirCorrector()"), "注销入口必须存在");
+  }
+
+  /** 注销入口必须幂等：先置空字段再停（重复调用是空操作，热重载新装配不会拿到正在停的实例）。 */
+  @Test
+  void correctorTeardownIsIdempotent() throws IOException {
+    String runtime = read("AntiXrayRuntime.java");
+    int method = runtime.indexOf("private void stopDigAirCorrector() {");
+    int next = runtime.indexOf("void stopForDisable() {");
+    assertTrue(method > 0 && next > method, "用例锚点失效");
+    String body = runtime.substring(method, next);
+    assertTrue(body.indexOf("digAirCorrector = null;") < body.indexOf("corrector.stop()"),
+        "必须先置空再停");
+  }
+
+  /** 注册走可注入的序列（可离线测「一半失败逆序回滚」），且 start 幂等。 */
+  @Test
+  void registrationSequenceIsInjectableAndIdempotent() throws IOException {
+    String corrector = corrector();
+    assertTrue(corrector.contains("static boolean register(Registrar registrar)"), "注册序列必须可离线测");
+    assertTrue(corrector.contains("static void unregister(Registrar registrar)"), "注销序列必须可离线测");
+    int start = corrector.indexOf("public boolean start() {");
+    int stop = corrector.indexOf("public void stop() {");
+    assertTrue(start > 0 && stop > start, "用例锚点失效");
+    String body = corrector.substring(start, stop);
+    assertTrue(body.contains("if (registered) {"), "二次注册必须幂等（不重复挂监听）");
+    assertTrue(body.contains("register(registrar)"), "start 必须走同一条注册序列");
+  }
+
+  /** 发包异常必须可见：独立计数并进入停用汇总行。 */
+  @Test
+  void sendFailureIsVisibleInTheStopSummary() throws IOException {
+    String corrector = corrector();
+    assertTrue(corrector.contains("sendFailed"), "发包异常要单独计数");
+    int summary = corrector.indexOf("挖掘空气格纠正汇总");
+    assertTrue(summary > 0, "停用汇总行必须存在");
+    assertTrue(corrector.substring(summary).contains("sendFailed.sum()"), "汇总行必须包含发包失败");
+  }
+
   /** 纠正包是单播空气：不得取消原包、不得写世界。 */
   @Test
   void correctionIsPureUnicastAndNeverCancelsInput() throws IOException {

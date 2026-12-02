@@ -76,6 +76,8 @@ public final class DigAirCorrector extends PacketAdapter implements Listener {
   final LongAdder skipped = new LongAdder();
   /** 构包自检失败（写入无效）：宁可这条不发，也绝不发一个坐标/方块态没写进去的包。 */
   final LongAdder invalidPackets = new LongAdder();
+  /** 发包本身抛异常（连接已断 / 管线被别的插件拒绝）：与 {@link #invalidPackets} 分开计数，便于定位。 */
+  final LongAdder sendFailed = new LongAdder();
 
   public DigAirCorrector(Plugin plugin, ProtocolManager protocolManager) {
     // 只读观察者：用 MONITOR（不取消、不改写；排在其它监听器之后，避免影响它们对原包的处理顺序）
@@ -85,9 +87,98 @@ public final class DigAirCorrector extends PacketAdapter implements Listener {
   }
 
   /**
-   * 注册同步入站监听 + 退出清理。
+   * 注册原语：真实实现走 ProtocolLib / Bukkit 事件总线，单元测试可注入假实现（不需要服务端）。
    *
-   * @return {@code true} = 已注册（结构自检通过）；{@code false} = 未注册（自检失败或注册异常，已留下 WARNING）。
+   * <p>把「注册 → 失败回滚」的顺序抽出来，是为了让「一半失败必须逆序清理」这条纪律可以被离线下测：
+   * 顺序写死在 {@code try/catch} 里只能靠人眼保证。
+   */
+  interface Registrar {
+
+    void addPacketListener() throws Throwable;
+
+    void removePacketListener() throws Throwable;
+
+    void registerQuitListener() throws Throwable;
+
+    void unregisterQuitListener() throws Throwable;
+
+    void warn(String message);
+  }
+
+  private final Registrar registrar = new Registrar() {
+    @Override
+    public void addPacketListener() {
+      protocolManager.addPacketListener(DigAirCorrector.this);
+    }
+
+    @Override
+    public void removePacketListener() {
+      protocolManager.removePacketListener(DigAirCorrector.this);
+    }
+
+    @Override
+    public void registerQuitListener() {
+      getPlugin().getServer().getPluginManager().registerEvents(DigAirCorrector.this, getPlugin());
+    }
+
+    @Override
+    public void unregisterQuitListener() {
+      HandlerList.unregisterAll(DigAirCorrector.this);
+    }
+
+    @Override
+    public void warn(String message) {
+      getPlugin().getLogger().warning(message);
+    }
+  };
+
+  /**
+   * 依次注册包监听与退出监听；<b>后者失败必须逆序撤掉前者</b>。
+   *
+   * <p>否则会留下一个「已挂到 ProtocolLib 管线、却永远不会生效」的 {@code PacketAdapter}——它每个包都跑一遍，
+   * 而 {@code registered == false} 又让它立刻返回，既泄漏又难查。回滚本身失败时记一条 WARNING（需要重启）。
+   *
+   * @return {@code true} = 两者都已注册；{@code false} = 已回滚到「什么都没注册」的状态
+   */
+  static boolean register(Registrar registrar) {
+    try {
+      registrar.addPacketListener();
+    } catch (Throwable throwable) {
+      registrar.warn("挖掘空气格纠正注册失败（包监听），已跳过：" + throwable);
+      return false;
+    }
+    try {
+      registrar.registerQuitListener();
+      return true;
+    } catch (Throwable throwable) {
+      try {
+        registrar.removePacketListener();
+      } catch (Throwable rollback) {
+        registrar.warn("挖掘空气格纠正回滚已注册的包监听失败（需重启服务器才能彻底清除）：" + rollback);
+      }
+      registrar.warn("挖掘空气格纠正注册失败（退出监听），已回滚包监听并跳过：" + throwable);
+      return false;
+    }
+  }
+
+  /** 注销顺序与注册相反；任何一步失败都不影响下一步（停用路径绝不能半途中断）。 */
+  static void unregister(Registrar registrar) {
+    try {
+      registrar.removePacketListener();
+    } catch (Throwable throwable) {
+      registrar.warn("注销挖掘空气格纠正的包监听失败（通常可忽略）：" + throwable);
+    }
+    try {
+      registrar.unregisterQuitListener();
+    } catch (Throwable throwable) {
+      registrar.warn("注销挖掘空气格纠正的退出监听失败（通常可忽略）：" + throwable);
+    }
+  }
+
+  /**
+   * 注册同步入站监听 + 退出清理（<b>幂等</b>：已在运行直接返回 {@code true}，绝不重复挂监听）。
+   *
+   * @return {@code true} = 已注册（结构自检通过）；{@code false} = 未注册（自检失败或注册异常，已回滚并留 WARNING）。
    *         调用方据此决定是否持有本实例——「注册上却永远不生效」的假 handler 比不注册更坏。
    */
   public boolean start() {
@@ -97,41 +188,28 @@ public final class DigAirCorrector extends PacketAdapter implements Listener {
     if (!selfCheck()) {
       return false;
     }
-    try {
-      protocolManager.addPacketListener(this);
-      getPlugin().getServer().getPluginManager().registerEvents(this, getPlugin());
-      registered = true;
-      getPlugin().getLogger().fine("挖掘空气格纠正已启用：入站挖掘/右键命中服务端空气时只向发起玩家回发该格");
-      return true;
-    } catch (Throwable throwable) {
-      registered = false;
-      getPlugin().getLogger().warning("挖掘空气格纠正注册失败（已跳过）：" + throwable);
+    if (!register(registrar)) {
       return false;
     }
+    registered = true;
+    getPlugin().getLogger().fine("挖掘空气格纠正已启用：入站挖掘/右键命中服务端空气时只向发起玩家回发该格");
+    return true;
   }
 
-  /** 注销监听器；可重复调用、异常安全。 */
+  /** 注销监听器；可重复调用（未注册时是空操作）、异常安全。 */
   public void stop() {
     if (!registered) {
       return;
     }
+    // 先置位再注销：注销过程中若还有在途包进入回调，直接走 registered==false 的早退，不会读到已摘除的链表。
     registered = false;
-    try {
-      protocolManager.removePacketListener(this);
-    } catch (Throwable throwable) {
-      getPlugin().getLogger().fine("注销挖掘空气格纠正监听器失败（通常可忽略）：" + throwable);
-    }
-    try {
-      HandlerList.unregisterAll(this);
-    } catch (Throwable throwable) {
-      getPlugin().getLogger().fine("注销挖掘空气格纠正退出监听失败（通常可忽略）：" + throwable);
-    }
+    unregister(registrar);
     // 每次停用/热重载打一行汇总：真机验收与线上排障都靠它取数，不必把计数接进别人的诊断文件。
     getPlugin().getLogger().info("挖掘空气格纠正汇总：挖掘目标 " + digTargets.sum() + "，右键目标 "
         + useTargets.sum() + "，非点方块动作 " + nonTargetActions.sum() + "，解析失败 " + unparsed.sum()
         + "，纠正 " + corrected.sum() + "，跳过 " + skipped.sum() + "，去重 " + duplicates.sum()
         + "，限频 " + rateLimited.sum() + "，未投递 " + undeliverable.sum() + "，构包无效 "
-        + invalidPackets.sum());
+        + invalidPackets.sum() + "，发包失败 " + sendFailed.sum());
   }
 
   /** 玩家退出：清掉其限频槽位（随会话有界）。 */
@@ -379,6 +457,7 @@ public final class DigAirCorrector extends PacketAdapter implements Listener {
       protocolManager.sendServerPacket(player, packet, ReplayPackets.marker(packet.getType()), true);
       return true;
     } catch (Throwable throwable) {
+      sendFailed.increment();
       getPlugin().getLogger().fine("挖掘空气格纠正发包失败（已忽略）：" + throwable);
       return false;
     }
@@ -390,6 +469,8 @@ public final class DigAirCorrector extends PacketAdapter implements Listener {
    * <p>不一致就整体停用并 WARNING——「注册上但永远解析不到坐标」的静默 handler 是最坏的形态。
    */
   private boolean selfCheck() {
+    // 每次自检都从「可用」开始判断：同一个实例在修好环境后重新 start() 不能被上一次的失败永久钉死
+    disabled = false;
     List<String> problems = new ArrayList<>();
     try {
       PacketContainer dig = new PacketContainer(PacketType.Play.Client.BLOCK_DIG);
