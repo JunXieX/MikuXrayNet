@@ -165,6 +165,13 @@ public final class BlockChangeMerger extends PacketAdapter implements Listener {
    */
   private static final long LATE_CORRECTION_BUDGET_MILLIS = 2L;
 
+  /**
+   * 登记簿租约的兜底超时（毫秒）：写出后复核的回调若因任何原因不到达，租约到期强制摘表，避免泄漏。
+   *
+   * <p>正常路径由回调 {@code release()} 收口（毫秒级），这个超时只用于「回调永远不来」的退化情形。
+   */
+  private static final long LATE_LEASE_TIMEOUT_MILLIS = 1000L;
+
   /** 时间预算的纳秒形式（避免热路径反复换算）。 */
   private static final long LATE_CORRECTION_BUDGET_NANOS =
       TimeUnit.MILLISECONDS.toNanos(LATE_CORRECTION_BUDGET_MILLIS);
@@ -1148,6 +1155,7 @@ public final class BlockChangeMerger extends PacketAdapter implements Listener {
     Set<Coord> passed = Set.of();
     Set<Coord> passedSealed = null;
     LateWrites<WrappedBlockData> lateLog = null;
+    LateLogLease lateLease = null;
     boolean redeem = false;
     boolean clustersDeferred = false;
     String currentWorld = null;
@@ -1156,6 +1164,7 @@ public final class BlockChangeMerger extends PacketAdapter implements Listener {
         // 同 flushInternal：登记簿先于 flushed 置位发布（顺序不可换，见那里的说明）。
         if (target.cancelledPackets > 0) {
           lateLog = lateWrites.begin(target.uuid, target.context);
+          lateLease = new LateLogLease(target.uuid, lateLog);
         }
         // 与 flush 共用同一个「恰好处理一次」闸：谁先拿到 flushed 谁负责，另一方成 no-op
         if (!target.flushed.compareAndSet(false, true)) {
@@ -1196,7 +1205,8 @@ public final class BlockChangeMerger extends PacketAdapter implements Listener {
         recordTrace(BlockUpdateTrace.Decision.REDEEM, target.worldName(), clusters, buffered, 0, 0, 0,
             "补发 " + cancelled + " 个原包；来源 " + source + "；缓冲世界 " + target.worldName()
                 + " = 当前世界 " + currentWorld);
-        deliver(target.uuid, target.connection, target.context, clusters, passed, cancelled, lateLog);
+        deliver(target.uuid, target.connection, target.context, clusters, passed, cancelled, lateLog,
+            lateLease);
         return;
       }
       stats.discarded(source, cancelled);
@@ -1209,8 +1219,8 @@ public final class BlockChangeMerger extends PacketAdapter implements Listener {
         lateCorrectionAborted.incrementAndGet();
       }
     } finally {
-      if (lateLog != null) {
-        lateWrites.finish(target.uuid, lateLog);
+      if (lateLease != null) {
+        lateLease.finishIfIdle();
       }
     }
   }
@@ -1488,7 +1498,8 @@ public final class BlockChangeMerger extends PacketAdapter implements Listener {
    */
   private void correctLateDeliveries(Player player, UUID playerId,
       PlayerPositionSnapshots.Session connection, WorldContext pinned,
-      List<List<Update<WrappedBlockData>>> survivors, LateWrites<WrappedBlockData> lateLog) {
+      List<List<Update<WrappedBlockData>>> survivors, LateWrites<WrappedBlockData> lateLog,
+      LateLogLease lease) {
     if (lateLog == null || lateLog.size() == 0) {
       return;
     }
@@ -1503,14 +1514,14 @@ public final class BlockChangeMerger extends PacketAdapter implements Listener {
       if (plan.entries().isEmpty()) {
         return; // 已收敛：没有任何坐标还有更新的直发
       }
-      sendLatePlan(player, playerId, connection, pinned, lateLog, plan, true);
+      sendLatePlan(player, playerId, connection, pinned, lateLog, plan, true, lease);
       written.putAll(plan.written());
     }
     // 轮次用尽：最后一次收尾校正，绝不把「还有更新没写」留在旧值上收工
     if (stillDeliverable(playerId, connection, pinned)) {
       LatePlan<WrappedBlockData> tail = planLateCorrections(survivors, lateLog, written);
       if (!tail.entries().isEmpty()) {
-        sendLatePlan(player, playerId, connection, pinned, lateLog, tail, true);
+        sendLatePlan(player, playerId, connection, pinned, lateLog, tail, true, lease);
         written.putAll(tail.written());
       }
     }
@@ -1532,7 +1543,7 @@ public final class BlockChangeMerger extends PacketAdapter implements Listener {
    */
   private void sendLatePlan(Player player, UUID playerId, PlayerPositionSnapshots.Session connection,
       WorldContext pinned, LateWrites<WrappedBlockData> lateLog, LatePlan<WrappedBlockData> plan,
-      boolean probeTail) {
+      boolean probeTail, LateLogLease lease) {
     Map<SectionKey, List<Update<WrappedBlockData>>> bySection = new LinkedHashMap<>();
     for (Map.Entry<Coord, LateWrites.Delivery<WrappedBlockData>> entry : plan.entries().entrySet()) {
       Coord coord = entry.getKey();
@@ -1540,13 +1551,22 @@ public final class BlockChangeMerger extends PacketAdapter implements Listener {
           ignored -> new ArrayList<>())
           .add(new Update<>(coord.x(), coord.y(), coord.z(), entry.getValue().data()));
     }
-    int remaining = bySection.size();
     for (Map.Entry<SectionKey, List<Update<WrappedBlockData>>> section : bySection.entrySet()) {
       List<Update<WrappedBlockData>> blocks = section.getValue();
-      PacketPostListener post = probeTail && --remaining == 0
-          ? new TailOrderProbe(player, playerId, connection, pinned, blocks, plan.written(), lateLog)
+      // 每个 section 各挂一个复核：收尾轮没有「下一轮」，只给最后一个 section 挂会让其它 section 的
+      // 「计划读取→入队」窗口无人复核（独审 B2）。每个 probe 只复读本包坐标，不重扫整批。
+      PacketPostListener post = probeTail && lease != null
+          ? new TailOrderProbe(player, playerId, connection, pinned, blocks, plan.written(), lateLog, lease)
           : null;
-      if (!sendSection(player, section.getKey(), blocks, true, post)) {
+      if (post != null) {
+        lease.arm();
+      }
+      boolean sent = sendSection(player, section.getKey(), blocks, true, post);
+      if (post != null && (!sent || orderingUnavailable.get())) {
+        // 结构失败或已退回无标记发送：该包的回调不会到达，立刻释放这一份租约
+        lease.release();
+      }
+      if (!sent) {
         // 补正包写不出去 = 该格客户端停在旧态（真实丢失），按既有口径计入发送失败
         stats.sendFailed.add(blocks.size());
         trace.record(BlockUpdateTrace.Decision.VERIFY_FAIL, null, true, blocks.size(),
@@ -1555,6 +1575,67 @@ public final class BlockChangeMerger extends PacketAdapter implements Listener {
       }
     }
     lateCorrections.incrementAndGet();
+  }
+
+  /**
+   * 登记簿租约：把 {@code lateWrites.finish} <b>延后到最后一个写出后回执执行完</b>。
+   *
+   * <p><b>为什么不能提前摘</b>：{@code deliver} 返回时包才刚入队，事件循环稍后才写出并触发 post 回调；
+   * 若此刻就把登记簿从 registry 摘掉，回调之前到达的直发 {@code record()} 找不到这本 log（record 只遍历
+   * registry），回调里的复核就看不见它——最后一次读/写之间的窗口重新被打开。
+   *
+   * <p>计数（每个 probe 一份）确保多 section 时「全部回调结束」才摘；另有 1s 兜底超时，
+   * 回调永不到达时强制摘表，不泄漏。
+   */
+  private final class LateLogLease {
+
+    private final UUID playerId;
+    private final LateWrites<WrappedBlockData> log;
+    private final AtomicInteger pending = new AtomicInteger();
+    private final AtomicBoolean finished = new AtomicBoolean();
+    private volatile ScheduledFuture<?> timeout;
+
+    private LateLogLease(UUID playerId, LateWrites<WrappedBlockData> log) {
+      this.playerId = playerId;
+      this.log = log;
+    }
+
+    /** 挂一个回调前调用：租约在最后一个回调 {@code release()} 后才摘表。 */
+    private void arm() {
+      pending.incrementAndGet();
+      if (timeout == null) {
+        try {
+          timeout = flusher.schedule(this::finish, LATE_LEASE_TIMEOUT_MILLIS, TimeUnit.MILLISECONDS);
+        } catch (Throwable rejected) {
+          // 执行器已关闭（停用中）：不设兜底，由 finishIfIdle / 进程退出收口
+        }
+      }
+    }
+
+    /** 回调结束（无论是否补写）调用一次。 */
+    private void release() {
+      if (pending.decrementAndGet() <= 0) {
+        finish();
+      }
+    }
+
+    /** 没有任何回调在飞时立刻摘表（正常收敛、被丢弃、异常等路径）。 */
+    private void finishIfIdle() {
+      if (pending.get() <= 0) {
+        finish();
+      }
+    }
+
+    private void finish() {
+      if (!finished.compareAndSet(false, true)) {
+        return;
+      }
+      ScheduledFuture<?> scheduled = timeout;
+      if (scheduled != null) {
+        scheduled.cancel(false);
+      }
+      lateWrites.finish(playerId, log);
+    }
   }
 
   /**
@@ -1573,10 +1654,11 @@ public final class BlockChangeMerger extends PacketAdapter implements Listener {
     private final List<Update<WrappedBlockData>> written;
     private final Map<Coord, Long> versions;
     private final LateWrites<WrappedBlockData> lateLog;
+    private final LateLogLease lease;
 
     private TailOrderProbe(Player player, UUID playerId, PlayerPositionSnapshots.Session connection,
         WorldContext pinned, List<Update<WrappedBlockData>> written, Map<Coord, Long> versions,
-        LateWrites<WrappedBlockData> lateLog) {
+        LateWrites<WrappedBlockData> lateLog, LateLogLease lease) {
       super(plugin);
       this.player = player;
       this.playerId = playerId;
@@ -1585,6 +1667,7 @@ public final class BlockChangeMerger extends PacketAdapter implements Listener {
       this.written = written;
       this.versions = versions;
       this.lateLog = lateLog;
+      this.lease = lease;
     }
 
     @Override
@@ -1600,9 +1683,12 @@ public final class BlockChangeMerger extends PacketAdapter implements Listener {
           return;
         }
         // 只补一次，且不挂回调：不会形成补发链
-        sendLatePlan(player, playerId, connection, pinned, lateLog, recheck, false);
+        sendLatePlan(player, playerId, connection, pinned, lateLog, recheck, false, null);
       } catch (Throwable ignored) {
         // 写出后复核绝不允许把异常抛回注入器
+      } finally {
+        // 最后一个回调结束后才摘登记簿（独审 B3）：摘早了，回调之前到达的直发就记不进这本 log
+        lease.release();
       }
     }
   }
@@ -2018,6 +2104,7 @@ public final class BlockChangeMerger extends PacketAdapter implements Listener {
   private boolean flushInternal(Pending target) {
     List<List<Update<WrappedBlockData>>> clusters = List.of();
     LateWrites<WrappedBlockData> lateLog = null;
+    LateLogLease lateLease = null;
     Set<Coord> passed = Set.of();
     int cancelled = 0;
     int discarded = 0;
@@ -2036,6 +2123,7 @@ public final class BlockChangeMerger extends PacketAdapter implements Listener {
         // happens-before：读到 flushed=true 的直发一定能看到这本登记簿。
         if (target.cancelledPackets > 0) {
           lateLog = lateWrites.begin(target.uuid, target.context);
+          lateLease = new LateLogLease(target.uuid, lateLog);
         }
         // 「是否已冲刷」与缓冲读写共用同一把锁，保证不会边冲刷边追加
         if (!target.flushed.compareAndSet(false, true)) {
@@ -2125,7 +2213,8 @@ public final class BlockChangeMerger extends PacketAdapter implements Listener {
               "世界未知（索引或快照缺失/心跳过期），已按不丢处理");
         }
       }
-      deliver(target.uuid, target.connection, target.context, clusters, passed, cancelled, lateLog);
+      deliver(target.uuid, target.connection, target.context, clusters, passed, cancelled, lateLog,
+          lateLease);
     } catch (Throwable throwable) {
       logThrottled(throwable);
       if (lateLog != null && cancelled > 0) {
@@ -2133,9 +2222,9 @@ public final class BlockChangeMerger extends PacketAdapter implements Listener {
         lateCorrectionAborted.incrementAndGet();
       }
     } finally {
-      if (lateLog != null) {
-        // 交付完成（或本批被丢弃 / 异常）后摘掉登记簿：此后同格直发都是最终态，不需要再补正。
-        lateWrites.finish(target.uuid, lateLog);
+      if (lateLease != null) {
+        // 只有在「没有回调在飞」时才摘登记簿；有回调在飞时由最后一个回调 release() 收口（独审 B3）
+        lateLease.finishIfIdle();
       }
     }
     return true;
@@ -2149,7 +2238,7 @@ public final class BlockChangeMerger extends PacketAdapter implements Listener {
    */
   private void deliver(UUID playerId, PlayerPositionSnapshots.Session connection, WorldContext pinned,
       List<List<Update<WrappedBlockData>>> clusters, Set<Coord> passed, int cancelled,
-      LateWrites<WrappedBlockData> lateLog) {
+      LateWrites<WrappedBlockData> lateLog, LateLogLease lease) {
     Player player;
     try {
       player = Bukkit.getPlayer(playerId);
@@ -2211,7 +2300,7 @@ public final class BlockChangeMerger extends PacketAdapter implements Listener {
       stats.blockMergeBatches.increment();
       stats.blockChangesMerged.add(cancelled);
       // 本批写完了：把「写之前就已直发」的同格最新值补一帧（见 LateWrites 的封闭性说明）
-      correctLateDeliveries(player, playerId, connection, pinned, survivors, lateLog);
+      correctLateDeliveries(player, playerId, connection, pinned, survivors, lateLog, lease);
       return;
     }
     // 合并包构造/发送失败：逐条补发。原包入缓冲时已取消，这里必须把变更交付出去（幂等重发）。
@@ -2237,7 +2326,7 @@ public final class BlockChangeMerger extends PacketAdapter implements Listener {
       }
     }
     // 校验失败 → 逐条补发这条路径同样已经把旧值写了出去，补正不能漏
-    correctLateDeliveries(player, playerId, connection, pinned, survivors, lateLog);
+    correctLateDeliveries(player, playerId, connection, pinned, survivors, lateLog, lease);
   }
 
   /**

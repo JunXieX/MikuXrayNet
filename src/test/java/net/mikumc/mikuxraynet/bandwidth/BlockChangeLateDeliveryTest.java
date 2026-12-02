@@ -329,6 +329,38 @@ class BlockChangeLateDeliveryTest {
   }
 
   @Test
+  @DisplayName("负例 11 · 提交后、回调前又有新直发：登记簿必须仍然可见，复核要能补上它")
+  void deliveryAfterSubmitButBeforeCallbackIsStillCorrected() {
+    BlockChangeMerger.LateWriteRegistry<String> registry = new BlockChangeMerger.LateWriteRegistry<>();
+    UUID player = UUID.randomUUID();
+    WorldContext world = context("world", 7L);
+    BlockChangeMerger.Coord coord = new BlockChangeMerger.Coord(X, Y, Z);
+    BlockChangeMerger.LateWrites<String> log = registry.begin(player, world);
+
+    registry.record(player, world, List.of(at(X, Y, Z, "AIR")));
+    BlockChangeMerger.LatePlan<String> plan =
+        BlockChangeMerger.planLateCorrections(one(X, Y, Z, "SAND"), log, none());
+    Wire wire = new Wire();
+    wire.write(coord, "SAND");
+    applyPlan(wire, plan);                       // 补正包已提交（入队）
+
+    // 提交之后、事件循环写出并回调之前，又发生一次同格直发
+    registry.record(player, world, List.of(at(X, Y, Z, "STONE")));
+    assertEquals("AIR", wire.state(coord), "此刻包还没真正写出，终态仍是上一版");
+
+    // 回调（写出后复核）必须能看到它——前提是登记簿此刻仍然可见（B3：不能在 deliver 返回时就摘表）
+    BlockChangeMerger.LatePlan<String> recheck =
+        BlockChangeMerger.planLateCorrections(one(X, Y, Z, "SAND"), log, plan.written());
+    assertEquals("STONE", recheck.entries().get(coord).data(),
+        "登记簿若已摘表，这里会看不到 STONE —— 正是 B3 要防的漏");
+    applyPlan(wire, recheck);
+    assertEquals("STONE", wire.state(coord), "复核补上后终态正确");
+
+    registry.finish(player, log);                 // 最后一个回调结束才摘
+    assertTrue(registry.isEmpty());
+  }
+
+  @Test
   @DisplayName("直发快路：没有在途批次时不登记（登记簿为空，且之后开的批次看不到更早的直发）")
   void recordWithoutInflightBatchIsNoOp() {
     BlockChangeMerger.LateWriteRegistry<String> registry = new BlockChangeMerger.LateWriteRegistry<>();
@@ -358,7 +390,8 @@ class BlockChangeLateDeliveryTest {
       assertTrue(begin >= 0, signature + " 必须在封存前发布登记簿");
       assertTrue(cas > begin,
           "登记簿必须发布在 flushed 置位之前：置位后封包线程不再往缓冲记账，中间不能有记账真空");
-      assertTrue(body.contains("lateWrites.finish("), signature + " 必须在 finally 里摘除登记簿");
+      assertTrue(body.contains("new LateLogLease("),
+          signature + " 必须在封存时创建租约（摘表由租约统一收口，不在 finally 直接 finish）");
     }
 
     String deliver = methodBody(merger, "private void deliver(UUID playerId");
@@ -378,16 +411,40 @@ class BlockChangeLateDeliveryTest {
     assertTrue(sendLate.contains("sendSection(player, section.getKey(), blocks, true, post)"),
         "补正包必须走 echo 发送：MONITOR 观察者仍会看到 filters=false 的包，必须让它按回声早退");
     assertTrue(sendLate.contains("TailOrderProbe("),
-        "最后一个 section 包必须挂写出后复核（只针对本包坐标，不重扫整批）");
-    assertTrue(sendLate.contains("sendLatePlan(player, playerId, connection, pinned, lateLog, recheck, false)"),
-        "复核后的补写不得再挂回调：只补一次，不形成链");
+        "每个实际发出的 section 都要挂写出后复核（独审 B2：收尾轮没有下一轮，只挂最后一个会漏）");
+    assertTrue(sendLate.contains("probeTail && lease != null") && !sendLate.contains("--remaining"),
+        "每个 section 各自持有独立回调，不再按「最后一个」挑选");
+    assertTrue(sendLate.contains("lease.arm()") && sendLate.contains("lease.release()"),
+        "发送失败/能力闸回落时必须释放该份租约：回调不会到达");
+    String lease = methodBody(merger, "private final class LateLogLease {");
+    assertTrue(lease.contains("LATE_LEASE_TIMEOUT_MILLIS"),
+        "回调永不到达时必须靠租约超时兜底摘表（不泄漏）");
+    assertTrue(lease.contains("lateWrites.finish(playerId, log)") && lease.contains("finished.compareAndSet"),
+        "摘表必须一次性完成（引用计数归零 + CAS），不得重复 finish");
+    for (String signature : new String[] {
+        "private boolean flushInternal(Pending target) {",
+        "private void discard(Pending target, ThrottleStats.DiscardSource source, String destination) {"}) {
+      String body = methodBody(merger, signature);
+      assertTrue(body.contains("lateLease.finishIfIdle()"),
+          signature + " 必须在「没有回调在飞」时才摘表（B3），不能在 deliver 返回时就 finish");
+      assertFalse(body.contains("lateWrites.finish("),
+          signature + " 不得直接摘表：摘表统一走租约");
+    }
+    String probe = methodBody(merger, "private final class TailOrderProbe extends PacketPostAdapter {");
+    assertTrue(probe.contains("lease.release()"), "回调必须在 finally 里释放租约");
+    assertTrue(probe.indexOf("lease.release()") > probe.indexOf("onPostEvent"),
+        "释放必须在回调体内（写出完成）而不是构造时");
+    assertTrue(probe.contains("sendLatePlan(player, playerId, connection, pinned, lateLog, recheck, false, null)"),
+        "复核后的补写不得再挂回调：只补一次，不形成链（这条在 probe 体内，不在 sendLatePlan 体内）");
     String echo = methodBody(merger,
         "private boolean sendSection(Player player, SectionKey section, List<Update<WrappedBlockData>> blocks,");
     assertTrue(echo.contains("ReplayPackets.marker("),
         "echo 包必须带随包回声标记，否则 observeUpdatesWithoutRevealer 会把补正记成世界变更（自记账）");
-    assertTrue(echo.indexOf("if (echo)") >= 0
-        && echo.indexOf("if (echo)") < echo.indexOf("sendServerPacket(player, packet, false)"),
-        "echo 分支必须先于无标记发送");
+    int echoSendAt = echo.indexOf("sendServerPacket(player, packet, marker, false)");
+    int plainSendAt = echo.indexOf("sendServerPacket(player, packet, false)");
+    assertTrue(echoSendAt > 0 && plainSendAt > echoSendAt,
+        "echo 分支（带 marker）必须在前：后面那条无标记发送是 else 分支，"
+            + "不是 catch 里的兜底（catch 兜底在 echo 分支内部，位于 marker 发送之后）");
 
     String onSending = methodBody(merger, "public void onPacketSending(PacketEvent event) {");
     int replay = onSending.indexOf("ReplayPackets.isReplay(");
