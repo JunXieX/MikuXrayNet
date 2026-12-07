@@ -148,9 +148,9 @@ class ThrottlePipelineTest {
     assertFalse(ThrottlePipeline.plan(
         config("entity-packets:\n  skip-zero-movement: false\n"), true).entityPackets(),
         "skip-zero-movement=false 时不注册（行为开关优先）");
-  /** 已在运行时，重复启动必须先短路：不清理活模块，也不重置上次记录的状态。 */
-   * 「未检测到 ProtocolLib」等 WARNING）。
-   */
+  }
+
+  /** 已在运行时，重复启动不应清理活模块或重置状态。 */
   @Test
   void startReturnsImmediatelyWhenAlreadyRunning() throws Exception {
     RecordingLogger logger = new RecordingLogger();
