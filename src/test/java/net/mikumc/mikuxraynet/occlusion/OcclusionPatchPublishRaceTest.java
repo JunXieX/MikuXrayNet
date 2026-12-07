@@ -286,6 +286,41 @@ class OcclusionPatchPublishRaceTest {
     assertForty(store, false);
   }
 
+  @Test
+  void mixedGeometryRetainsUntouchedCellsAndUsesLastPatchAcrossAllPages() {
+    var store = new OcclusionStore();
+    var original = new BitmapOcclusion();
+    boolean[] expected = new boolean[4096];
+    for (int cell = 0; cell < expected.length; cell++) {
+      boolean occupied = cell % 3 == 0;
+      original.setOccluding(cell & 15, cell >>> 8, (cell >>> 4) & 15, occupied);
+      expected[cell] = occupied;
+    }
+    // 修改每个 long 的首位和符号位；其余格必须保留原始几何。
+    for (int cell = 0; cell < expected.length; cell++) {
+      if ((cell & 63) == 0 || (cell & 63) == 63) {
+        int x = cell & 15, y = cell >>> 8, z = (cell >>> 4) & 15;
+        store.setBlockOccluding(x, y, z, expected[cell]);
+        expected[cell] = !expected[cell];
+        store.setBlockOccluding(x, y, z, expected[cell]);
+      }
+    }
+    assertNull(store.section(0, 0, 0));
+    for (int attempt = 0; attempt < 2; attempt++) {
+      store.restoreColumn(0, 0, 0, new SectionOcclusion[] {original}, null);
+      SectionOcclusion live = store.section(0, 0, 0);
+      assertNotNull(live);
+      for (int cell = 0; cell < expected.length; cell++) {
+        int x = cell & 15, y = cell >>> 8, z = (cell >>> 4) & 15;
+        assertEquals(expected[cell], live.isOccludingLocal(x, y, z));
+        assertEquals(cell % 3 == 0, original.isOccludingLocal(x, y, z), "不可改写调用方持有的旧快照");
+      }
+    }
+    store.removeColumn(0, 0);
+    assertEquals(1, store.restoreMissingColumn(0, 0, 0, new SectionOcclusion[] {original}));
+    assertSame(original, store.section(0, 0, 0), "列卸载后不得复用上一代的补丁");
+  }
+
   private static void patchForty(OcclusionStore store, boolean value) {
     int[] xs = new int[40], ys = new int[40], zs = new int[40];
     boolean[] values = new boolean[40];
