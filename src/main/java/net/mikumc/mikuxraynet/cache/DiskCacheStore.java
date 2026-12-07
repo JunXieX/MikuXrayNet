@@ -415,11 +415,10 @@ public final class DiskCacheStore implements AutoCloseable {
   }
 
   /**
-   * 写入一个区块的缓存负载；{@code payload} 只在通过全部容量判定后才被求值。
+   * 提交惰性写入。入口先按估算大小和当前额度筛选；最终额度由磁盘线程打开区域文件后判定。
    *
-   * @param encodedBytes   编码后的字节数（用于「超长」与容量判定，必须先于编码算出，见
-   *                       {@link DiskPayload#encodedLength}）
-   * @param payload        惰性负载工厂（通过判定后调用一次）
+   * @param encodedBytes 编码前估算的负载长度，见 {@link DiskPayload#encodedLength}
+   * @param payload      通过入口筛选后调用一次的负载工厂
    */
   public void put(String worldName, int chunkX, int chunkZ, int configHash, int encodedBytes,
       PayloadSupplier payload) {
@@ -430,15 +429,8 @@ public final class DiskCacheStore implements AutoCloseable {
       stats.rejectedBySize.increment();
       return;
     }
-    // max-entries <= 0 表示不限制（磁盘换命中率：条目不淘汰，内存只保留「已打开文件」的桶，
-    // 不随总条目线性增长）。
-    if (config.maxEntries() > 0 && approximateEntries.get() >= config.maxEntries()) {
-      // 已达条目上限即拒绝写入（不区分「新条目」与「覆盖已有条目」）。
-      //
-      // 曾考虑放行「覆盖已有条目」以免缓存停止更新，但唯一可靠的判据（该区块是否已有条目）只存在于
-      // RegionFile 的槽位表，而那属于磁盘线程：非磁盘线程要么同步等待（在改写工作线程上多一个磁盘 IO，
-      // 且磁盘线程自己调用时是自等自），要么只能猜。两者都比「满了就拒」更差——缓存只是可选加速，
-      // 到了上限后不再更新旧条目不会影响任何正确性（内容新鲜度由源字节指纹保证，过期条目会被回收）。
+    // 入队前可省去无效编码；额度的最终判定在磁盘线程打开区域文件后进行。
+    if (entryLimitReached()) {
       stats.rejectedByCapacity.increment();
       return;
     }
@@ -638,6 +630,10 @@ public final class DiskCacheStore implements AutoCloseable {
     return true;
   }
 
+  private boolean entryLimitReached() {
+    return config.maxEntries() > 0 && approximateEntries.get() >= config.maxEntries();
+  }
+
   private void doPut(String worldName, int chunkX, int chunkZ, int configHash, long writtenAt,
       byte[] payload) throws IOException {
     // 复核实际负载长度：put() 的上限判定用的是调用方给的 encodedBytes（惰性负载在判定后才真正编码）。
@@ -668,6 +664,11 @@ public final class DiskCacheStore implements AutoCloseable {
       // 必须在入口就返回，不能只依赖 RegionFile#put 内部的避让——put 返回 false 在本方法里意味着
       // 「未覆盖已有条目」，会让下面把一条根本没写进去的条目录进 accountedEntries / approximateEntries。
       // 语义：只是少缓存一条（fail-open），压缩结束后后续写入照常。
+      return;
+    }
+    // 打开已有区域会补入其磁盘条目；之前排队的写入也可能刚用完额度。
+    if (entryLimitReached()) {
+      stats.rejectedByCapacity.increment();
       return;
     }
     int chunkIndex = BufferedLinearV3Format.chunkIndex(chunkX, chunkZ);
