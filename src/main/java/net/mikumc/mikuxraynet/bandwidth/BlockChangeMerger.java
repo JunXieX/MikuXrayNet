@@ -398,6 +398,10 @@ public final class BlockChangeMerger extends PacketAdapter implements Listener {
       }
     }
 
+    boolean needsPassTracking(UUID playerId, boolean hasPending) {
+      return hasPending;
+    }
+
     boolean isEmpty() {
       return logs.isEmpty();
     }
@@ -1861,7 +1865,7 @@ public final class BlockChangeMerger extends PacketAdapter implements Listener {
         recordTracePass(worldName, true, coordShorts, section);
         // 本包已是成形批量包：无论有无待发缓冲都直接放行。有缓冲时只需记「这些坐标的新态已下发」，
         // 用 short[] 逐格解包即可——不必为记账把整包解析成 WrappedBlockData[]（每坐标一个反射包装 + 一条 Update）。
-        if (pending.get(player.getUniqueId()) == null) {
+        if (!lateWrites.needsPassTracking(player.getUniqueId(), pending.containsKey(player.getUniqueId()))) {
           stats.blockChangesPassed.increment();
           return;
         }

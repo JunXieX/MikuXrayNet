@@ -89,6 +89,35 @@ class BlockChangeLateDeliveryTest {
   }
 
   @Test
+  void batchPassAfterDetachPreservesTheMostRecentBlock() {
+    var registry = new BlockChangeMerger.LateWriteRegistry<String>();
+    UUID player = UUID.randomUUID();
+    UUID other = UUID.randomUUID();
+    WorldContext world = context("world", 7L);
+    var coord = new BlockChangeMerger.Coord(X, Y, Z);
+    assertFalse(registry.needsPassTracking(player, false));
+    assertTrue(registry.needsPassTracking(player, true));
+    var sealed = registry.begin(player, world);
+    try {
+      List<Update<String>> direct = new ArrayList<>();
+      for (int i = 0; i < BlockChangeMerger.MULTI_BLOCK_BATCH_THRESHOLD; i++) {
+        direct.add(at(X + i, Y, Z, "AIR"));
+      }
+      assertTrue(BlockChangeMerger.bypassesMerge(true, direct.size()));
+      assertFalse(registry.needsPassTracking(other, false), "其他接收者的批次不应触发解包");
+      if (registry.needsPassTracking(player, false)) {
+        registry.record(player, world, direct);
+      }
+      var plan = BlockChangeMerger.planLateCorrections(one(X, Y, Z, "SAND"), sealed, none());
+      assertTrue(plan.entries().containsKey(coord), "已摘出待发窗口的大包直通仍须覆盖旧沙");
+      assertEquals("AIR", plan.entries().get(coord).data());
+    } finally {
+      registry.finish(player, sealed);
+    }
+    assertFalse(registry.needsPassTracking(player, false));
+  }
+
+  @Test
   @DisplayName("负例 1 · 旧批已摘出→同格新空气直发→旧批到达：补正后终态必须是空气")
   void lateAirWinsOverOlderSealedWrite() {
     BlockChangeMerger.LateWriteRegistry<String> registry = new BlockChangeMerger.LateWriteRegistry<>();
