@@ -185,6 +185,39 @@ class DiskCacheStoreTest {
   }
 
   @Test
+  void queuedWritesShareOneEntryLimit(@TempDir Path dir) throws Exception {
+    byte[] first = payload(128);
+    try (DiskCacheStore cache = store(dir, config(1, 600, 600))) {
+      // 两个真实 put 都先入队；磁盘线程退出这个任务后才开始处理第一笔写入。
+      diskThreadExecutor(cache).submit(() -> {
+        cache.put(WORLD, 0, 0, 1, first);
+        cache.put(WORLD, 1, 0, 1, payload(256));
+      }).get(5, TimeUnit.SECONDS);
+      assertArrayEquals(first, cache.get(WORLD, 0, 0, 1));
+      assertEquals(1, cache.entries());
+      assertNull(cache.get(WORLD, 1, 0, 1));
+      assertEquals(1L, cache.stats().rejectedByCapacity.sum());
+    }
+  }
+
+  @Test
+  void firstWriteAfterRestartHonorsExistingRegionEntries(@TempDir Path dir) {
+    byte[] first = payload(128);
+    try (DiskCacheStore writer = store(dir, config(1, 600, 600))) {
+      writer.put(WORLD, 0, 0, 1, first);
+      assertArrayEquals(first, writer.get(WORLD, 0, 0, 1));
+    }
+    try (DiskCacheStore reopened = store(dir, config(1, 600, 600))) {
+      // 重启后第一次操作就是写，不先用 get 帮它装载区域索引。
+      reopened.put(WORLD, 1, 0, 1, payload(256));
+      assertArrayEquals(first, reopened.get(WORLD, 0, 0, 1));
+      assertEquals(1, reopened.entries());
+      assertNull(reopened.get(WORLD, 1, 0, 1));
+      assertEquals(1L, reopened.stats().rejectedByCapacity.sum());
+    }
+  }
+
+  @Test
   void entryCapacityLimitRejectsNewWrites(@TempDir Path dir) {
     try (DiskCacheStore store = store(dir, config(1, 600, 600))) {
       byte[] first = payload(128);
