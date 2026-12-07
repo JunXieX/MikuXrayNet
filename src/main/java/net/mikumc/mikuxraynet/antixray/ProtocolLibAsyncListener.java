@@ -1420,11 +1420,6 @@ public final class ProtocolLibAsyncListener extends PacketAdapter {
     }
   }
 
-  private void scheduleReplay(Player player, UUID playerId, ChunkChangeJournal.Receiver receiver) {
-    replayCoordinator.schedule(player, playerId, receiver, 0L);
-  }
-
-
   /**
    * 区块封包<b>真正放行之后</b>，作废「该接收者在这个区块」的已显形标记。
    *

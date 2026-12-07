@@ -49,7 +49,6 @@ public final class LeakFilterListener extends PacketAdapter {
         // 伪装坐标上的这类包会让客户端据此推断出真方块的身份（隐藏坐标的二次泄露）。
         PacketType.Play.Server.BLOCK_ACTION,
         PacketType.Play.Server.NAMED_SOUND_EFFECT,
-        PacketType.Play.Server.CUSTOM_SOUND_EFFECT,
         PacketType.Play.Server.WORLD_PARTICLES,
         PacketType.Play.Server.EXPLOSION);
     this.protocolManager = protocolManager;
@@ -129,8 +128,7 @@ public final class LeakFilterListener extends PacketAdapter {
       return position != null && isHidden(obfuscatedChunkIndex, revealedSet, playerId, worldName,
           position.getX(), position.getY(), position.getZ());
     }
-    if (type == PacketType.Play.Server.NAMED_SOUND_EFFECT
-        || type == PacketType.Play.Server.CUSTOM_SOUND_EFFECT) {
+    if (type == PacketType.Play.Server.NAMED_SOUND_EFFECT) {
       Integer x = packet.getIntegers().readSafely(0);
       Integer y = packet.getIntegers().readSafely(1);
       Integer z = packet.getIntegers().readSafely(2);

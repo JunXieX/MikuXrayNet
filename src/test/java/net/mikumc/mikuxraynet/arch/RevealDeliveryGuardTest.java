@@ -65,7 +65,7 @@ class RevealDeliveryGuardTest {
     String source = stripComments(readSource("antixray/ProtocolLibAsyncListener.java"));
     String release = methodBody(source, "completeRelease");
     assertTrue(release.contains("signalPacketTransmission(event)"));
-    assertFalse(release.contains("scheduleReplay("));
+    assertFalse(release.contains("replayCoordinator."), "修复从写出回调开始，而不是从允许原包发送时开始");
     assertFalse(release.contains("getScheduler("));
     String observer = methodBody(source, "registerDeliveryObserver");
     assertNotNull(observer, "registerDeliveryObserver 必须存在");

@@ -59,7 +59,7 @@ class PacketThreadPurityTest {
   static {
     strict("antixray/ProtocolLibAsyncListener.java",
         "onPacketSending", "handleChunk", "handleBatchStart", "handleBatchFinish", "appliesTo",
-        "observeUpdatesWithoutRevealer", "onChunkWritten", "scheduleReplay", "boundContext");
+        "observeUpdatesWithoutRevealer", "onChunkWritten", "boundContext");
     strict("antixray/BlockChangeRevealListener.java",
         "onPacketSending", "unregisterSingle", "unregisterMulti", "observeChange", "isOurRevealEcho",
         "recordChange", "worldNameOf", "exposes");
