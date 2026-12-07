@@ -159,6 +159,17 @@
                 <groupId>org.apache.maven.plugins</groupId>
                 <artifactId>maven-resources-plugin</artifactId>
                 <version>3.3.1</version>
+                <executions><execution>
+                    <id>stage-airsand-qa</id><phase>prepare-package</phase>
+                    <goals><goal>copy-resources</goal></goals>
+                    <configuration>
+                        <outputDirectory>${project.build.directory}/airsand-qa</outputDirectory>
+                        <resources>
+                            <resource><directory>qa-fixture</directory><includes><include>paper-plugin.yml</include></includes></resource>
+                            <resource><directory>${project.build.testOutputDirectory}</directory><includes><include>qa/airsand/*.class</include></includes></resource>
+                        </resources>
+                    </configuration>
+                </execution></executions>
             </plugin>
             <plugin>
                 <groupId>org.apache.maven.plugins</groupId>
@@ -199,6 +210,10 @@
                 <groupId>org.apache.maven.plugins</groupId>
                 <artifactId>maven-jar-plugin</artifactId>
                 <version>3.4.2</version>
+                <executions><execution>
+                    <id>package-airsand-qa</id><phase>package</phase><goals><goal>jar</goal></goals>
+                    <configuration><classifier>airsand-qa</classifier><classesDirectory>${project.build.directory}/airsand-qa</classesDirectory></configuration>
+                </execution></executions>
                 <configuration>
                     <!--
                       体积优化：不再写入 META-INF/maven/**/pom.xml 与 pom.properties（对运行期无用）。

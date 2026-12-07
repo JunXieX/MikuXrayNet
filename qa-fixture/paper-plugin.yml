@@ -1,0 +1,9 @@
+name: AirSandQaFixture
+version: '1.0.0'
+main: qa.airsand.AirSandFixture
+api-version: '26.2'
+authors:
+  - JunXieX
+description: Isolated single-player block display QA fixture
+load: POSTWORLD
+folia-supported: true
