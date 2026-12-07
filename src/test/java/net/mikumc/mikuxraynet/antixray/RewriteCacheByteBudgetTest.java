@@ -150,6 +150,38 @@ class RewriteCacheByteBudgetTest {
   }
 
   @Test
+  void expiredReadsReleaseThePayloadEvenWithoutAnyLaterPut() throws ReflectiveOperationException {
+    var cache = new RewriteCache<byte[]>(16, 2L * 1024 * 1024, 5 * SECOND_NANOS,
+        () -> clock[0], bytes -> bytes.length);
+    for (int i = 0; i < 4; i++) {
+      cache.put("world", i, 0, 1, new byte[256 * 1024]);
+    }
+    assertEquals(1L << 20, cache.bytes());
+    var mapField = RewriteCache.class.getDeclaredField("entries");
+    mapField.setAccessible(true);
+    var map = (java.util.Map<?, ?>) mapField.get(cache);
+    Class<?> entryType = map.values().iterator().next().getClass();
+    var valueField = entryType.getDeclaredField("value");
+    valueField.setAccessible(true);
+    var queueField = RewriteCache.class.getDeclaredField("clockQueue");
+    queueField.setAccessible(true);
+
+    clock[0] = 6 * SECOND_NANOS;
+    for (int i = 0; i < 4; i++) {
+      assertNull(cache.get("world", i, 0, 1));
+    }
+    assertEquals(0, cache.rawSize());
+    assertEquals(0L, cache.bytes());
+    long pinned = 0;
+    for (Object node : (Iterable<?>) queueField.get(cache)) {
+      if (entryType.isInstance(node) && valueField.get(node) instanceof byte[] bytes) {
+        pinned += bytes.length;
+      }
+    }
+    assertEquals(0L, pinned, "已从字节账释放的区块数据不应继续被 CLOCK 强引用");
+  }
+
+  @Test
   void expiredEntriesDoNotConsumeByteBudget() {
     // 过期窗口 5 秒；先放一条 6 字节，再把时钟推过窗口，然后放另一条 6 字节
     RewriteCache<String> cache = cache(64, 10L, 5 * SECOND_NANOS);
