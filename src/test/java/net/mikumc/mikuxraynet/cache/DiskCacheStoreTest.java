@@ -164,6 +164,62 @@ class DiskCacheStoreTest {
   }
 
   @Test
+  void fileLimitDoesNotChargeAnEvictedSlotAgain(@TempDir Path dir) throws Exception {
+    var capped = new AntiXrayConfig.DiskCache(true, 0, 1, 600, 2, 600,
+        3600, 4, 256, false, AntiXrayConfig.DEFAULT_ZSTD_DOWNLOAD_URL, 10, "");
+    byte[][] records = {randomPayload(300 * 1024, 1), randomPayload(300 * 1024, 2),
+        randomPayload(300 * 1024, 3)};
+    Path file = dir.resolve(WORLD).resolve("r.0.0.b_linear");
+    try (DiskCacheStore cache = store(dir, capped)) {
+      for (int i = 0; i < records.length; i++) {
+        cache.put(WORLD, i, 0, 1, records[i]);
+      }
+      byte[] last = cache.get(WORLD, 2, 0, 1);
+      assertTrue(Files.size(file) > BufferedLinearV3Format.DATA_AREA_OFFSET,
+          "第三个槽装载后，至少一个脏槽应已由 LRU 追加到实际文件");
+      assertEquals(0L, cache.stats().rejectedBySize.sum(), "已被驱逐写盘的槽不应再占待写额度");
+      assertArrayEquals(records[2], last);
+    }
+    assertTrue(Files.size(file) < 1024L * 1024);
+    try (DiskCacheStore reopened = store(dir, capped)) {
+      for (int i = 0; i < records.length; i++) {
+        assertArrayEquals(records[i], reopened.get(WORLD, i, 0, 1));
+      }
+    }
+  }
+
+  @Test
+  void fileLimitReleasesEachCompletedFlushBatch(@TempDir Path dir) throws Exception {
+    int batch = RegionFile.FLUSH_BATCH_RECORDS;
+    var capped = new AntiXrayConfig.DiskCache(true, 0, 1, 600, batch + 2, 600,
+        3600, 4, 256, false, AntiXrayConfig.DEFAULT_ZSTD_DOWNLOAD_URL, 10, "");
+    Path file = dir.resolve(WORLD).resolve("r.0.0.b_linear");
+    byte[] extra = randomPayload(256 * 1024, 70);
+    int extraX = (batch + 1) & 31, extraZ = (batch + 1) >> 5;
+    try (DiskCacheStore cache = store(dir, capped)) {
+      for (int i = 0; i <= batch; i++) {
+        cache.put(WORLD, i & 31, i >> 5, 1, randomPayload(512 * 1024 / batch, i));
+      }
+      // 此任务内 flush 直接写第一批；新 put 已先入队，会在剩余批次的续写之前运行。
+      long firstBatchSize = diskThreadExecutor(cache).submit(() -> {
+        cache.put(WORLD, extraX, extraZ, 1, extra);
+        cache.flush();
+        return Files.size(file);
+      }).get(10, TimeUnit.SECONDS);
+      assertTrue(firstBatchSize > BufferedLinearV3Format.DATA_AREA_OFFSET);
+      byte[] last = cache.get(WORLD, extraX, extraZ, 1);
+      assertEquals(0L, cache.stats().rejectedBySize.sum(), "第一批已落盘，仅剩余脏槽应占待写额度");
+      assertArrayEquals(extra, last);
+    }
+    assertTrue(Files.size(file) < 1024L * 1024);
+    try (DiskCacheStore reopened = store(dir, capped)) {
+      assertArrayEquals(extra, reopened.get(WORLD, extraX, extraZ, 1));
+      assertArrayEquals(randomPayload(512 * 1024 / batch, batch),
+          reopened.get(WORLD, batch & 31, batch >> 5, 1));
+    }
+  }
+
+  @Test
   void putThenGetReturnsIdenticalPayload(@TempDir Path dir) {
     try (DiskCacheStore store = store(dir, config(1024, 600, 600))) {
       byte[] data = payload(2_048);
