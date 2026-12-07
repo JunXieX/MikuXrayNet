@@ -151,6 +151,9 @@ final class RegionFile implements AutoCloseable {
   private final BufferedLinearV3Format.Entry[][] slots =
       new BufferedLinearV3Format.Entry[BufferedLinearV3Format.BUCKET_COUNT][];
   private final boolean[] dirty = new boolean[BufferedLinearV3Format.BUCKET_COUNT];
+  // 未配置单文件限额时不建表；已落盘的槽位在脏标记清除时同步归还额度。
+  private long[] pendingBucketBytes;
+  private long pendingBytes;
 
   /** 已加载 bucket 的 LRU（accessOrder=true，值恒为 FALSE，仅借其顺序）。 */
   private final LinkedHashMap<Integer, Boolean> loaded = new LinkedHashMap<>(8, 0.75f, true);
@@ -492,7 +495,7 @@ final class RegionFile implements AutoCloseable {
     for (int bucket = 0; bucket < BufferedLinearV3Format.BUCKET_COUNT; bucket++) {
       positions[bucket] = 0L;
       bucketSizes[bucket] = 0L;
-      dirty[bucket] = false;
+      setDirty(bucket, false);
       slots[bucket] = null;
     }
     loaded.clear();
@@ -669,19 +672,39 @@ final class RegionFile implements AutoCloseable {
       // 上层只损失一条缓存写入（fail-open），绝不产生半个写入或状态错乱。
       return false;
     }
-    BufferedLinearV3Format.Entry[] bucketSlots = ensureLoaded(bucketIndex(chunkIndex));
+    int bucket = bucketIndex(chunkIndex);
+    BufferedLinearV3Format.Entry[] bucketSlots = ensureLoaded(bucket);
     int slot = slotInBucket(chunkIndex);
     boolean replaced = bucketSlots[slot] != null;
     bucketSlots[slot] = entry;
-    dirty[bucketIndex(chunkIndex)] = true;
+    setDirty(bucket, true);
     return replaced;
   }
 
-  /** 0x06 每桶恰好一个槽：覆盖后的原始长度只与新负载有关。 */
-  long encodedBucketSizeEstimateAfterPut(int chunkIndex, int payloadLength) {
-    // 先装载目标槽：驱逐其它脏槽可能会追加到文件，调用方随后才能读取最新的 sizeBytes()。
-    ensureLoaded(bucketIndex(chunkIndex));
-    return 2L * Integer.BYTES + BufferedLinearV3Format.entryEncodedLength(payloadLength);
+  /** 文件的实际长度，加上本次覆盖后仍待追加的所有记录。 */
+  long projectedFileSizeAfterPut(int chunkIndex, int payloadLength) {
+    int target = bucketIndex(chunkIndex);
+    ensureLoaded(target); // LRU 可能在这里先写出别的脏槽。
+    if (pendingBucketBytes == null) {
+      pendingBucketBytes = new long[BufferedLinearV3Format.BUCKET_COUNT];
+      // 首次写入前，惰性清理过期条目的读取也可能已产生脏槽。
+      for (int bucket : loaded.keySet()) {
+        if (dirty[bucket]) {
+          setDirty(bucket, true);
+        }
+      }
+    }
+    long replacementBytes = 2L * Integer.BYTES + BufferedLinearV3Format.entryEncodedLength(payloadLength);
+    return fileSize + pendingBytes - pendingBucketBytes[target] + replacementBytes;
+  }
+
+  private void setDirty(int bucket, boolean value) {
+    dirty[bucket] = value;
+    if (pendingBucketBytes != null) {
+      long bytes = value ? 2L * Integer.BYTES + BufferedLinearV3Format.encodedBucketLength(slots[bucket]) : 0L;
+      pendingBytes += bytes - pendingBucketBytes[bucket];
+      pendingBucketBytes[bucket] = bytes;
+    }
   }
 
   /**
@@ -715,7 +738,7 @@ final class RegionFile implements AutoCloseable {
       return false;
     }
     bucketSlots[slot] = null;
-    dirty[bucket] = true;
+    setDirty(bucket, true);
     return true;
   }
 
@@ -765,7 +788,7 @@ final class RegionFile implements AutoCloseable {
       channel.force(false);
       for (int bucket = 0; bucket < flushed.length; bucket++) {
         if (flushed[bucket]) {
-          dirty[bucket] = false;
+          setDirty(bucket, false);
         }
       }
       garbageBytes = Math.max(0L, fileSize - BufferedLinearV3Format.DATA_AREA_OFFSET - liveBytes);
@@ -970,7 +993,7 @@ final class RegionFile implements AutoCloseable {
       for (int bucket = 0; bucket < all.length; bucket++) {
         positions[bucket] = newPositions[bucket];
         bucketSizes[bucket] = newSizes[bucket];
-        dirty[bucket] = false;
+        setDirty(bucket, false);
         loaded.remove(bucket);
       }
       slotsLoad(all);
@@ -1369,7 +1392,7 @@ final class RegionFile implements AutoCloseable {
         }
         writePosTable();
         // 与 flushDirty 同口径：偏移表写成功后才清 dirty（失败则保持为真、下轮重试，避免新副本成为孤儿）
-        dirty[candidate] = false;
+        setDirty(candidate, false);
         // 驱逐落盘后旧副本成为垃圾：与 flushDirty/compact 口径一致地重算垃圾字节数，
         // 否则压缩回收的「垃圾占比」判定会低估，垃圾迟迟得不到回收
         garbageBytes = Math.max(0L,
@@ -1377,7 +1400,6 @@ final class RegionFile implements AutoCloseable {
         return candidate;
       } catch (IOException exception) {
         // 落盘（或偏移表写入）失败：保留脏标记与内存态，等下次 flush/close 再试；跳过它另选
-        dirty[candidate] = true;
       }
     }
     return -1;

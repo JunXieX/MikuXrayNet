@@ -123,10 +123,12 @@ class DiskCacheStoreTest {
       Field opened = DiskCacheStore.class.getDeclaredField("open");
       opened.setAccessible(true);
       long retained = 0;
+      Field budget = RegionFile.class.getDeclaredField("pendingBucketBytes");
+      budget.setAccessible(true);
       for (Object handle : ((java.util.Map<?, ?>) opened.get(cache)).values()) {
-        Field budget = handle.getClass().getDeclaredField("pendingBucketBytes");
-        budget.setAccessible(true);
-        long[] slots = (long[]) budget.get(handle);
+        Field region = handle.getClass().getDeclaredField("file");
+        region.setAccessible(true);
+        long[] slots = (long[]) budget.get(region.get(handle));
         if (slots != null) {
           retained += (long) slots.length * Long.BYTES;
         }

@@ -4,7 +4,6 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -138,36 +137,6 @@ public final class DiskCacheStore implements AutoCloseable {
     /** 最近一次访问的单调纳秒（只有磁盘线程写）：闲置关句柄与文件级 LRU 淘汰都用它（不受系统改时间影响）。 */
     private volatile long lastAccessNanos;
 
-    /**
-     * 已接受但尚未 append 到文件里的负载字节（只有磁盘线程访问）。
-     *
-     * <p><b>为什么必须单独记账</b>：{@link RegionFile#put} 只改内存并标脏，真正 append 发生在
-     * {@link RegionFile#flushDirty()}（维护周期 / 显式 flush / 关闭）。只看
-     * {@link RegionFile#sizeBytes()} 会漏掉整批待落盘数据，导致「单文件上限」在首次落盘时被一次性冲破
-     * （实测出现过 16MB 上限却写出 30MB 文件）。
-     */
-    private long pendingBytes;
-
-    /** 仅设置单文件上限时按需分配。同槽覆盖只记最新一份，否则会重复消耗额度。 */
-    private long[] pendingBucketBytes;
-
-    private long[] pendingBucketBytes() {
-      long[] table = this.pendingBucketBytes;
-      if (table == null) {
-        table = new long[BufferedLinearV3Format.BUCKET_COUNT];
-        this.pendingBucketBytes = table;
-      }
-      return table;
-    }
-
-    /** 待落盘记账清零（该文件的整桶数据已随 flush / 压缩完整落到文件）。 */
-    private void clearPending() {
-      pendingBytes = 0L;
-      long[] table = this.pendingBucketBytes;
-      if (table != null) {
-        Arrays.fill(table, 0L);
-      }
-    }
 
     /**
      * 本句柄当前「计入」{@link #approximateEntries} 的条目数（只有磁盘线程访问）。
@@ -660,16 +629,10 @@ public final class DiskCacheStore implements AutoCloseable {
       return;
     }
     int chunkIndex = BufferedLinearV3Format.chunkIndex(chunkX, chunkZ);
-    int bucket = BufferedLinearV3Format.bucketIndex(chunkIndex);
-    long[] budget = null;
-    long projected = 0L;
-    if (maxFileSizeBytes > 0) {
-      budget = handle.pendingBucketBytes();
-      projected = handle.file.encodedBucketSizeEstimateAfterPut(chunkIndex, payload.length);
-      if (handle.file.sizeBytes() + handle.pendingBytes - budget[bucket] + projected >= maxFileSizeBytes) {
-        stats.rejectedBySize.increment();
-        return;
-      }
+    if (maxFileSizeBytes > 0
+        && handle.file.projectedFileSizeAfterPut(chunkIndex, payload.length) >= maxFileSizeBytes) {
+      stats.rejectedBySize.increment();
+      return;
     }
 
     BufferedLinearV3Format.Entry entry =
@@ -679,10 +642,7 @@ public final class DiskCacheStore implements AutoCloseable {
       handle.accountedEntries++;
       approximateEntries.incrementAndGet();
     }
-    if (budget != null) {
-      handle.pendingBytes += projected - budget[bucket];
-      budget[bucket] = projected;
-    }
+
   }
 
   /** 维护任务：落盘 → 压缩回收 → 关闭闲置句柄（全部在磁盘线程执行）。 */
@@ -723,25 +683,13 @@ public final class DiskCacheStore implements AutoCloseable {
       return; // 句柄已被关闭/替换：其脏数据由 close() 的全量落盘或重建路径处理
     }
     if (handle.file.isCompacting()) {
-      // 压缩独占期间 isDirty()/hasDirtySlots() 恒为 false（槽位数组正被压缩线程重建），若照常走到
-      // 下面的 clearPending()，就会在「压缩早退、什么都没写」时把待落盘记账清零 → doPut 的上限投影
-      // 少算脏桶。与 doPut / closeIdleHandles / compactGarbage 保持同一避让纪律。
       return;
     }
     try {
-      if (handle.file.isDirty()) {
-        int written = handle.file.flushDirty(RegionFile.FLUSH_BATCH_RECORDS);
-        if (written > 0 && handle.file.hasDirtySlots()) {
-          // 本批已写满预算且仍有脏记录：把余下部分排到队尾再写，让中间到达的读取先被服务
-          execute(() -> flushHandle(key, handle));
-          return; // 尚未全部落盘：不清零待落盘记账
-        }
-      }
-      // 走到这里有三种情形：(a) 没有脏数据；(b) 本批已把能写的都写完；(c) 一条都写不出去（编码失败等，
-      // 脏标记仍在）。(c) 必须保留待落盘记账，否则上限判定会低估，故只在确实没有脏记录时清零。
-      if (!handle.file.hasDirtySlots()) {
-        // 无论是否真的写过，此刻内存里的负载都已（随 bucket 整块）落到文件：待落盘记账清零
-        handle.clearPending();
+      if (handle.file.isDirty() && handle.file.flushDirty(RegionFile.FLUSH_BATCH_RECORDS) > 0
+          && handle.file.hasDirtySlots()) {
+        // 下一批排到队尾，让已排队的读操作先执行。
+        execute(() -> flushHandle(key, handle));
       }
     } catch (Throwable throwable) {
       if (!handle.file.channelOpen()) {
@@ -851,19 +799,7 @@ public final class DiskCacheStore implements AutoCloseable {
     }
   }
 
-  /**
-   * 【压缩线程】整文件重写单个区域文件；收工后在 finally 里排下一个文件（会话是单线程串行的）。
-   *
-   * <p>与旧实现（跑在磁盘线程上）的唯一差别是执行线程：这里能安全地长跑，因为磁盘线程已被
-   * {@link RegionFile#beginCompact()} 挡在该文件之外，且其余文件仍由磁盘线程正常服务。
-   *
-   * <p><b>{@code compact()} 返回后的一切收尾都必须回到磁盘线程执行</b>：{@code compact} 的 finally
-   * 已经 {@code endCompact()}（volatile 清标志），从那一刻起磁盘线程对该文件的避让全部解除。
-   * 若此时仍在压缩线程上改 {@code Handle} 的 {@code accountedEntries} / {@code pendingBytes}
-   * 或调用 {@link #removeAndClose}（内部会 {@code flushDirty} 写 channel），就与磁盘线程的
-   * {@code doPut}/{@code doGet} 构成无 happens-before 的数据竞争——轻则待落盘记账被清零、单文件
-   * 大小上限被击穿，重则两个线程同时写同一 FileChannel 的偏移表而损坏缓存文件。
-   */
+  /** 压缩线程独占 RegionFile；独占结束后，句柄记账和关闭仍由磁盘线程执行。 */
   private void runCompact(List<RegionKey> candidates, RegionKey key, Handle handle, int nextIndex) {
     try {
       int dropped = 0;
@@ -877,16 +813,8 @@ public final class DiskCacheStore implements AutoCloseable {
       final int compactDropped = dropped;
       final Throwable compactFailure = failure;
       if (!execute(() -> finishCompact(key, handle, compactDropped, compactFailure))) {
-        // 未入队有且只有两种成因，处理方式必须区分：
-        // · 已关闭：最终落盘 + 关闭句柄的任务已由 close() 排入磁盘线程，句柄会被正常关闭，
-        //   这里什么都不做即可（绝不在此线程 close——close() 只是"已提交"该任务，磁盘线程可能
-        //   正在执行它，两个线程同时 close/flush 同一 FileChannel 会踩坏偏移表）；
-        // · 积压被拒：磁盘线程仍然存活且照常使用该句柄。此时若在压缩线程上 close，就是与
-        //   doPut/doGet/flushAll 并发写同一个 FileChannel —— 正是本轮要消除的那类竞争。
-        // 跳过收尾的代价是记账偏保守（accountedEntries 多算、pendingBytes 偏大）：
-        // 前者在句柄下次重开时按真实条目数重扫纠正，后者由下一次 flushAll 的 clearPending() 归零，
-        // 两者都只是"少收几条缓存"，绝不会损坏文件，也不会卡住封包链路。
-        logger.fine("磁盘缓存压缩收尾未能回投磁盘线程（已跳过本轮记账，缓存只是少收几条）");
+        // 关闭时已有最终清理任务；积压时保留句柄，重开后重新计入实际条目。
+        logger.fine("磁盘缓存压缩收尾未能回投磁盘线程，条目计数将在重开时校正");
       }
     } finally {
       scheduleCompactStep(candidates, nextIndex);
@@ -904,12 +832,7 @@ public final class DiskCacheStore implements AutoCloseable {
       handle.accountedEntries = Math.max(0L, handle.accountedEntries - dropped);
       approximateEntries.updateAndGet(value -> Math.max(0, value - dropped));
     }
-    // 只有「压缩确实整文件重写并落盘」才清零待落盘记账：compact 的两条早退（锁不可用 / 预算超限）
-    // 并不会重写文件，脏槽位仍在内存——此时若清零，下一批 flush 的 projected 字节会漏算这些脏桶，
-    // 文件可能在「判定未到上限」的情况下被顶破单文件上限。dirty 全空才视为已重写。
-    if (!handle.file.hasDirtySlots()) {
-      handle.clearPending();
-    }
+
   }
 
   /** 条目保留判定：只按过期时间丢弃（内容新鲜度由负载里的原始字节指纹保证，见类注释）。 */
