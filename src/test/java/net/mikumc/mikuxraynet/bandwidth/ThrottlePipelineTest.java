@@ -7,6 +7,8 @@ import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.lang.reflect.Proxy;
+import java.net.URL;
+import java.net.URLClassLoader;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -218,6 +220,43 @@ class ThrottlePipelineTest {
     assertFalse(cleanupIncomplete(pipeline), "重复 stop() 必须是纯 no-op，不得产生清理失败标记");
     assertEquals(0, logger.warningCount(),
         "重复 stop() 不得产生 WARNING：" + logger.records());
+  }
+
+  @Test
+  void absentProtocolLibDoesNotBreakCleanupOfUnregisteredModules() throws Exception {
+    URL classes = ThrottlePipeline.class.getProtectionDomain().getCodeSource().getLocation();
+    String bandwidth = ThrottlePipeline.class.getPackageName() + ".";
+    // 保留 Paper 的接口，仅在真正装载带宽代码的类加载器中隐藏可选库。
+    try (var isolated = new URLClassLoader(new URL[] {classes}, getClass().getClassLoader()) {
+      @Override
+      protected Class<?> loadClass(String name, boolean resolve) throws ClassNotFoundException {
+        if (name.startsWith("com.comphenix.protocol.")) {
+          throw new ClassNotFoundException(name);
+        }
+        if (!name.startsWith(bandwidth)) {
+          return super.loadClass(name, resolve);
+        }
+        synchronized (getClassLoadingLock(name)) {
+          Class<?> type = findLoadedClass(name);
+          if (type == null) {
+            type = findClass(name);
+          }
+          if (resolve) {
+            resolveClass(type);
+          }
+          return type;
+        }
+      }
+    }) {
+      Class<?> type = isolated.loadClass(ThrottlePipeline.class.getName());
+      assertSame(isolated, type.getClassLoader());
+      Object pipeline = type.getConstructor(Plugin.class, BandwidthConfig.class)
+          .newInstance(pluginStub(), config("enabled: false\n"));
+      type.getMethod("start").invoke(pipeline);
+      type.getMethod("stop").invoke(pipeline);
+      type.getMethod("stop").invoke(pipeline);
+      assertEquals(false, type.getMethod("cleanupIncomplete").invoke(pipeline));
+    }
   }
 
   // ---------------------------------------------------------- 反射观测 / 替身
