@@ -11,6 +11,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.ScheduledThreadPoolExecutor;
 import net.mikumc.mikuxraynet.bandwidth.BlockChangeBatch.Update;
 import net.mikumc.mikuxraynet.util.PlayerWorldIndex.WorldContext;
 import org.bukkit.World;
@@ -390,6 +391,35 @@ class BlockChangeLateDeliveryTest {
   }
 
   @Test
+  void firstSectionMayFinishBeforeTheNextSectionIsSubmitted() {
+    var registry = new BlockChangeMerger.LateWriteRegistry<String>();
+    UUID player = UUID.randomUUID();
+    WorldContext world = context("world", 7L);
+    var log = registry.begin(player, world);
+    // 定时器与正常冲刷共享执行器；测试只驱动提交/回执，不依赖墙钟或等待线程。
+    try (var timer = new ScheduledThreadPoolExecutor(0) {
+      @Override
+      public java.util.concurrent.ScheduledFuture<?> schedule(Runnable job, long delay,
+          java.util.concurrent.TimeUnit unit) {
+        return super.schedule(job, 1, java.util.concurrent.TimeUnit.DAYS);
+      }
+    }) {
+      timer.setExecuteExistingDelayedTasksAfterShutdownPolicy(false);
+      var lease = new BlockChangeMerger.LateLogLease(timer, () -> registry.finish(player, log));
+      lease.arm();
+      lease.release(); // 第一段已经写出；发送方尚未提交第二段。
+      lease.arm();
+      registry.record(player, world, List.of(at(X, Y + 16, Z, "AIR")));
+      lease.finishIfIdle(); // 发送方结束，第二段仍在途。
+      var plan = BlockChangeMerger.planLateCorrections(one(X, Y + 16, Z, "SAND"), log, none());
+      assertTrue(plan.entries().containsKey(new BlockChangeMerger.Coord(X, Y + 16, Z)),
+          "第一段先回执时，第二段仍须收到同格的新状态");
+      lease.release();
+      assertTrue(registry.isEmpty(), "发送方和最后一个回执结束后才摘除登记簿");
+    }
+  }
+
+  @Test
   @DisplayName("直发快路：没有在途批次时不登记（登记簿为空，且之后开的批次看不到更早的直发）")
   void recordWithoutInflightBatchIsNoOp() {
     BlockChangeMerger.LateWriteRegistry<String> registry = new BlockChangeMerger.LateWriteRegistry<>();
@@ -445,10 +475,10 @@ class BlockChangeLateDeliveryTest {
         "每个 section 各自持有独立回调，不再按「最后一个」挑选");
     assertTrue(sendLate.contains("lease.arm()") && sendLate.contains("lease.release()"),
         "发送失败/能力闸回落时必须释放该份租约：回调不会到达");
-    String lease = methodBody(merger, "private final class LateLogLease {");
+    String lease = methodBody(merger, "static final class LateLogLease {");
     assertTrue(lease.contains("LATE_LEASE_TIMEOUT_MILLIS"),
         "回调永不到达时必须靠租约超时兜底摘表（不泄漏）");
-    assertTrue(lease.contains("lateWrites.finish(playerId, log)") && lease.contains("finished.compareAndSet"),
+    assertTrue(lease.contains("unregister.run()") && lease.contains("finished.compareAndSet"),
         "摘表必须一次性完成（引用计数归零 + CAS），不得重复 finish");
     for (String signature : new String[] {
         "private boolean flushInternal(Pending target) {",

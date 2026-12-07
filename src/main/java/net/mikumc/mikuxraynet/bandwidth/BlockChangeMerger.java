@@ -1172,7 +1172,8 @@ public final class BlockChangeMerger extends PacketAdapter implements Listener {
         // 同 flushInternal：登记簿先于 flushed 置位发布（顺序不可换，见那里的说明）。
         if (target.cancelledPackets > 0) {
           lateLog = lateWrites.begin(target.uuid, target.context);
-          lateLease = new LateLogLease(target.uuid, lateLog);
+          LateWrites<WrappedBlockData> registeredLog = lateLog;
+          lateLease = new LateLogLease(flusher, () -> lateWrites.finish(target.uuid, registeredLog));
         }
         // 与 flush 共用同一个「恰好处理一次」闸：谁先拿到 flushed 谁负责，另一方成 no-op
         if (!target.flushed.compareAndSet(false, true)) {
@@ -1591,21 +1592,21 @@ public final class BlockChangeMerger extends PacketAdapter implements Listener {
    * <p>计数（每个 probe 一份）确保多 section 时「全部回调结束」才摘；另有 1s 兜底超时，
    * 回调永不到达时强制摘表，不泄漏。
    */
-  private final class LateLogLease {
+  static final class LateLogLease {
 
-    private final UUID playerId;
-    private final LateWrites<WrappedBlockData> log;
+    private final ScheduledThreadPoolExecutor flusher;
+    private final Runnable unregister;
     private final AtomicInteger pending = new AtomicInteger();
     private final AtomicBoolean finished = new AtomicBoolean();
     private volatile ScheduledFuture<?> timeout;
 
-    private LateLogLease(UUID playerId, LateWrites<WrappedBlockData> log) {
-      this.playerId = playerId;
-      this.log = log;
+    LateLogLease(ScheduledThreadPoolExecutor flusher, Runnable unregister) {
+      this.flusher = flusher;
+      this.unregister = unregister;
     }
 
     /** 挂一个回调前调用：租约在最后一个回调 {@code release()} 后才摘表。 */
-    private void arm() {
+    void arm() {
       pending.incrementAndGet();
       if (timeout == null) {
         try {
@@ -1617,14 +1618,14 @@ public final class BlockChangeMerger extends PacketAdapter implements Listener {
     }
 
     /** 回调结束（无论是否补写）调用一次。 */
-    private void release() {
+    void release() {
       if (pending.decrementAndGet() <= 0) {
         finish();
       }
     }
 
     /** 没有任何回调在飞时立刻摘表（正常收敛、被丢弃、异常等路径）。 */
-    private void finishIfIdle() {
+    void finishIfIdle() {
       if (pending.get() <= 0) {
         finish();
       }
@@ -1638,7 +1639,7 @@ public final class BlockChangeMerger extends PacketAdapter implements Listener {
       if (scheduled != null) {
         scheduled.cancel(false);
       }
-      lateWrites.finish(playerId, log);
+      unregister.run();
     }
   }
 
@@ -2133,7 +2134,8 @@ public final class BlockChangeMerger extends PacketAdapter implements Listener {
         // happens-before：读到 flushed=true 的直发一定能看到这本登记簿。
         if (target.cancelledPackets > 0) {
           lateLog = lateWrites.begin(target.uuid, target.context);
-          lateLease = new LateLogLease(target.uuid, lateLog);
+          LateWrites<WrappedBlockData> registeredLog = lateLog;
+          lateLease = new LateLogLease(flusher, () -> lateWrites.finish(target.uuid, registeredLog));
         }
         // 「是否已冲刷」与缓冲读写共用同一把锁，保证不会边冲刷边追加
         if (!target.flushed.compareAndSet(false, true)) {
