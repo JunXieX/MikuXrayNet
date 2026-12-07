@@ -227,22 +227,9 @@ public final class RewriteCache<V> {
 
   /** 主存储：读取完全无锁。 */
   private final ConcurrentHashMap<Key, CacheEntry<V>> entries = new ConcurrentHashMap<>();
-  /**
-   * second-chance 环形队列（CLOCK 手）。
-   *
-   * <p>只在「真正新建条目」的 {@link #put} 分支 / 失效方法的同步块内增删；同键覆盖与读路径
-   * （{@link #get}）完全不碰它，因此读写不需要任何锁。队首是「最久未被再访问」的候选。
-   */
+  /** CLOCK 队列由 clockLock 保护；命中读取只标记 referenced。 */
   private final ArrayDeque<CacheEntry<V>> clockQueue = new ArrayDeque<>();
-  /**
-   * CLOCK 环形队列 / 淘汰结构的专用锁。
-   *
-   * <p><b>为什么从「方法级 synchronized」缩小到这把锁</b>：旧实现整个 {@link #put} 都串行化，
-   * 多个工作线程并发回填不同区块时被无谓地逐个排队。实际需要互斥的只有「环形队列增删 + 淘汰扫描」
-   * 这一小段；同键覆盖只在条目自身上做一次极短的同步（保证「值 / 体积 / 字节记账」三者自洽），
-   * 插入 {@code entries} 由 ConcurrentHashMap 保证线程安全，因此它们都在全局锁之外，
-   * 不同键的并发回填不再互相阻塞，CLOCK 语义保持不变。
-   */
+  /** 队列、容量淘汰和已驻留条目的权重变化共用这把锁。 */
   private final Object clockLock = new Object();
 
   /** 当前条目占用的近似字节总数（与 {@code entries} 口径一致：只统计仍驻留在主存储里的条目）。 */
@@ -324,7 +311,7 @@ public final class RewriteCache<V> {
     return entry.value;
   }
 
-  /** 写入（覆盖同键旧值）。同键覆盖与 {@code entries} 插入不加全局锁，仅新建条目时才同步维护 CLOCK 队列。 */
+  /** 写入或覆盖；同键只调整权重差，不重复加入 CLOCK 队列。 */
   public void put(String worldName, int x, int z, int configHash, V value) {
     long now = clock.getAsLong();
     long sizeBytes = weigher == null ? 0L : Math.max(0L, weigher.applyAsLong(value));
@@ -367,28 +354,22 @@ public final class RewriteCache<V> {
     }
   }
 
-  /**
-   * 同键原地覆盖：值 / 体积 / 字节记账必须在同一临界区内一起更新。
-   *
-   * <p>只锁<b>这一条</b>条目（不进入 {@link #clockLock}）：同键并发覆盖只可能来自「同一区块的两条
-   * 区块包同时改写完成」，锁竞争极低；换来的好处是字节总数不会因为读到旧体积而永久漂移。
-   */
+  /** 同键覆盖复用原 CLOCK 节点。同体积写不碰队列；变大时必须在本次 put 内兑现总预算。 */
   private void overwrite(CacheEntry<V> entry, V value, long sizeBytes, long now) {
     synchronized (entry) {
       long delta = sizeBytes - entry.sizeBytes;
       entry.value = value;
-      entry.sizeBytes = sizeBytes;
       entry.lastAccessNanos = now;
       entry.referenced = true;
-      // 字节增账必须与 invalidateWorld/invalidateAll 的「清表 + 重算」互斥：它们持 clockLock 改
-      // entries 与 bytes；若这里在锁外「判活 → 加账」，交错时会出现「条目已被清掉、账却仍被加上」的
-      // 永久偏高（该节点随后被当死节点丢弃、永不扣回，淘汰阈值被一路推高，直到 reload 才归零）。
-      // 锁序 entry → clockLock 安全：淘汰/移除路径（removeEntry/evictOverflow）只动 CHM 与 bytes，
-      // 不会再取 entry 监视器，不存在反向加锁。同体积覆盖（delta == 0）不进锁，热路径不变。
       if (delta != 0L) {
         synchronized (clockLock) {
           if (entries.get(entry.key) == entry) {
-            bytes.addAndGet(delta);
+            // 淘汰与世界失效也看 sizeBytes，不能先发布新权重再等待记账锁。
+            entry.sizeBytes = sizeBytes;
+            long total = bytes.addAndGet(delta);
+            if (delta > 0L && total > maximumBytes) {
+              evictOverflow();
+            }
           }
         }
       }
