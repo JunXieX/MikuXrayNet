@@ -487,6 +487,35 @@ class ChunkReplayCoordinatorTest {
   }
 
   @Test
+  void lateEvictionDuringBackoffDoesNotRefreshAgainAfterRecovery() {
+    Fixture fixture = new Fixture(1024);
+    var column = new ChunkChangeJournal.Column("world", 3, 4, 1L);
+    fixture.refreshResult = false;
+    fixture.coordinator.evicted(PLAYER, column);
+    fixture.runRegion(); // 第一次失败，已安排延迟重试。
+    assertEquals(1, fixture.refreshes.size());
+
+    fixture.refreshResult = true;
+    fixture.coordinator.evicted(PLAYER, column); // 同一旧区块包此时才写出。
+    fixture.runAll();
+    assertEquals(2, fixture.refreshes.size(), "失败后只需一次成功刷新；旧定时器不应再广播一整列");
+    assertTrue(fixture.gaps.isEmpty());
+  }
+
+  @Test
+  void repeatedEvictionDuringBackoffDoesNotRestartTheRetryBudget() {
+    Fixture fixture = new Fixture(1024);
+    var column = new ChunkChangeJournal.Column("world", 3, 4, 1L);
+    fixture.refreshResult = false;
+    fixture.coordinator.evicted(PLAYER, column);
+    fixture.runRegion();
+    fixture.coordinator.evicted(PLAYER, column);
+    fixture.runAll();
+    assertEquals(6, fixture.refreshes.size(), "一次初始刷新和五次退避重试共用同一份预算");
+    assertEquals(1, fixture.gaps.size(), "持续失败的一列只报告一次覆盖缺口");
+  }
+
+  @Test
   void latePacketDuringInflightRefreshGetsExactlyOneFollowUp() {
     Fixture fixture = new Fixture(1024);
     var column = new ChunkChangeJournal.Column("world", 0, 0, 1L);
