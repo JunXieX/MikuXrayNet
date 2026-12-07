@@ -328,11 +328,16 @@ public final class DigAirCorrector extends PacketAdapter implements Listener {
     boolean loaded = owns && world.isChunkLoaded(x >> 4, z >> 4);
     boolean sent = loaded && chunkSent(player, x >> 4, z >> 4);
     Location eye = sent ? player.getEyeLocation() : null;
+    if (eye == null) {
+      skipped.increment();
+      return;
+    }
     double range = AirCorrectionPolicy.interactionReach(blockInteractionRange(player));
-    boolean reach = eye != null && MiningSight.inRange(eye.getX(), eye.getY(), eye.getZ(), x, y, z, range);
-    boolean crosshair = reach && onCrosshair(world, eye, x, y, z, range);
-    BlockData data = crosshair ? readBlock(world, x, y, z) : null;
+    boolean reach = MiningSight.inRange(eye.getX(), eye.getY(), eye.getZ(), x, y, z, range);
+    BlockData data = reach ? readBlock(world, x, y, z) : null;
+    // 正常挖掘命中的是真方块；只有空气才需要沿准星检查，发包前仍须确认无遮挡。
     boolean air = data != null && AirCorrectionPolicy.isAirTarget(data.getMaterial());
+    boolean crosshair = air && onCrosshair(world, eye, x, y, z, range);
     if (!AirCorrectionPolicy.eligible(!disabled && registered, session, owns, loaded, sent, reach, crosshair,
         air)) {
       skipped.increment();

@@ -174,6 +174,17 @@ class AirCorrectionPolicyTest {
   }
 
   @Test
+  void ringRetainsTwoFullWindowsAndExpiresOnlyOlderEntries() {
+    var limiter = new AirCorrectionPolicy.Limiter();
+    for (int i = 0; i < 8; i++) {
+      assertEquals(AirCorrectionPolicy.Claim.GRANTED, limiter.claim(PLAYER, 90 + i / 4, i, 64, 0));
+    }
+    assertEquals(AirCorrectionPolicy.Claim.DUPLICATE, limiter.claim(PLAYER, 91, 0, 64, 0));
+    assertEquals(AirCorrectionPolicy.Claim.GRANTED, limiter.claim(PLAYER, 92, 0, 64, 0));
+    assertEquals(AirCorrectionPolicy.Claim.DUPLICATE, limiter.claim(PLAYER, 92, 4, 64, 0));
+  }
+
+  @Test
   void differentPlayersDoNotShareQuota() {
     AirCorrectionPolicy.Limiter limiter = new AirCorrectionPolicy.Limiter();
     UUID other = new UUID(0x3333L, 0x4444L);

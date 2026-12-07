@@ -1,33 +1,10 @@
 package net.mikumc.mikuxraynet.antixray;
 
-import java.util.LinkedHashMap;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import org.bukkit.Material;
 
-/**
- * 「挖掘/右键命中服务端空气」幽灵格的<b>纯判定、准星几何与限频</b>：不读世界、不发包、不碰封包对象，
- * 因此既可在封包线程（Netty）安全调用，也能离线单测。
- *
- * <p><b>事故形态与为什么这条路径必须存在</b>：客户端显示某格有方块、服务端早就是空气（真机报告是<b>普通沙</b>）。
- * 玩家对着它挖掘时服务端查不到方块，<b>不会派发任何 Bukkit 事件</b>（{@code BlockDamageEvent}/{@code BlockBreakEvent}
- * 只在真实方块上派发），既有的 {@code revealDigTarget} 因此永远等不到这次点击。要感知「客户端以为这里有方块」
- * 只能看入站包（{@code BLOCK_DIG} / {@code USE_ITEM_ON}）。
- *
- * <p><b>为什么判定里没有「矿物伪装索引 / 已显形集合 / 预显开关」</b>：事故是普通沙，它的空气格<b>不在</b>伪装清单里；
- * 把这几个当必要条件，真实故障会在第一道闸门就早退、永远修不到。纠正包改用<b>随包身份标记</b>
- * （{@code ReplayPackets}）让出站观察者跳过，因此连坐标回显也不需要——同格随后的真实放置不会被吞。
- *
- * <p><b>红线</b>：
- * <ul>
- *   <li><b>只回发真实空气</b>：{@link #isAirTarget(Material)} 为假一律不发。若允许回发真实方块，改过的客户端只要
- *       对任意坐标狂发挖掘包，就能让服务端把真实方块状态逐格告诉它——那是一条按需透视通道。空气不携带矿脉信息。</li>
- *   <li><b>必须沿准星、且没有隔墙</b>：{@link #rayEnterDistance} 要求目标格真的落在视线上，调用方再用射线确认
- *       「眼睛到该格之间没有遮挡」——因此不可能用伪造坐标拿到<b>墙后/远处</b>方块的状态。</li>
- *   <li><b>只发给发起玩家</b>：{@code Player#sendBlockChange} 单播，不改世界、不广播。</li>
- *   <li><b>不过滤原输入</b>：入站包不取消、不改写；本层只读坐标。</li>
- * </ul>
- */
+/** 面向普通幽灵方块的空气判定、可及距离和短时去重；不依赖矿物索引。 */
 final class AirCorrectionPolicy {
 
   /** 每名玩家每 50ms 窗口最多纠正的格数（防连点/持续挖掘打出包风暴）。 */
@@ -35,9 +12,6 @@ final class AirCorrectionPolicy {
 
   /** 同一坐标的去重窗口数（1 窗口 = 50ms）：窗口内的重复包只纠正一次。 */
   static final int DEDUPE_WINDOWS = 2;
-
-  /** 单玩家去重表条目上限：超出即整体清空（只让下一次多纠正一遍，不影响正确性）。 */
-  static final int DEDUPE_MAX = 64;
 
   /** 一个窗口的时长（纳秒）。封包线程不读服务端 tick，用单调时钟分桶即可。 */
   static final long WINDOW_NANOS = 50_000_000L;
@@ -50,14 +24,9 @@ final class AirCorrectionPolicy {
     return nanoTime / WINDOW_NANOS;
   }
 
-  /**
-   * 只有服务端确认为<b>空气</b>的目标格才允许回发。
-   *
-   * <p>{@link Material#isAir()} 覆盖 {@code AIR} / {@code CAVE_AIR} / {@code VOID_AIR}（客户端都渲染为空气）；
-   * 流体、雪层、草等都不是空气——回发它们没有纠正意义，只会让客户端少看到一层。
-   */
+  /** 26.2 的三种空气；使用枚举常量判别不触发 Bukkit 方块注册表加载。 */
   static boolean isAirTarget(Material material) {
-    return material != null && material.isAir();
+    return material == Material.AIR || material == Material.CAVE_AIR || material == Material.VOID_AIR;
   }
 
   /**
@@ -216,64 +185,58 @@ final class AirCorrectionPolicy {
     RATE_LIMITED
   }
 
-  /**
-   * 每玩家「窗口额度 + 同坐标短窗口去重」（纯内存，封包线程安全）。
-   *
-   * <p>判重与扣额度必须在<b>同一临界区</b>完成：分开做时，同一玩家在 Folia 上的两个区域线程并发领额度会把上限
-   * 突破成「上限 × 并发数」（与 {@code ProximityRevealer.TickQuota} 同一条理由）。这里按玩家加锁，玩家之间互不阻塞。
-   */
+  /** 当前窗口和前一窗口合计至多八次放行；只保留这些坐标，历史点击不会冲掉仍有效的去重记录。 */
   static final class Limiter {
+    private static final int HISTORY = MAX_CORRECTIONS_PER_WINDOW * DEDUPE_WINDOWS;
+    private final ConcurrentHashMap<UUID, PlayerWindow> players = new ConcurrentHashMap<>();
 
-    /** 槽位：[窗口号, 剩余额度]；窗口号变化即自动重置。 */
-    private final ConcurrentHashMap<UUID, long[]> slots = new ConcurrentHashMap<>();
-    /** 去重表：打包坐标 -> 最近一次处理的窗口号。 */
-    private final ConcurrentHashMap<UUID, LinkedHashMap<Long, Long>> recent = new ConcurrentHashMap<>();
-
-    /** 打包坐标 {@code x:26 | y:12 | z:26}（与工程内其它坐标键同一编码，负数安全）。 */
     static long pack(int x, int y, int z) {
       return ((long) (x & 0x3FFFFFF) << 38) | ((long) (y & 0xFFF) << 26) | (z & 0x3FFFFFF);
     }
 
-    /** 领一次「纠正额度」；同一玩家同一坐标在去重窗口内只允许一次。 */
     Claim claim(UUID player, long window, int x, int y, int z) {
       if (player == null) {
         return Claim.RATE_LIMITED;
       }
-      long key = pack(x, y, z);
-      LinkedHashMap<Long, Long> seen = recent.computeIfAbsent(player, ignored -> new LinkedHashMap<>());
-      long[] slot = slots.computeIfAbsent(player, ignored -> new long[] {Long.MIN_VALUE, 0L});
-      synchronized (slot) {
-        Long last = seen.get(key);
-        if (last != null && window - last < DEDUPE_WINDOWS) {
-          return Claim.DUPLICATE;
+      return players.computeIfAbsent(player, ignored -> new PlayerWindow()).claim(window, pack(x, y, z));
+    }
+
+    void clearPlayer(UUID player) {
+      if (player != null) {
+        players.remove(player);
+      }
+    }
+
+    int trackedPlayers() {
+      return players.size();
+    }
+
+    private static final class PlayerWindow {
+      private final long[] coordinates = new long[HISTORY];
+      private final long[] timestamps = new long[HISTORY];
+      private int historySize, next, granted;
+      private long window = Long.MIN_VALUE;
+
+      synchronized Claim claim(long observedWindow, long coordinate) {
+        if (observedWindow > window) {
+          window = observedWindow;
+          granted = 0;
         }
-        int available = slot[0] == window ? (int) slot[1] : MAX_CORRECTIONS_PER_WINDOW;
-        if (available <= 0) {
+        for (int i = 0; i < historySize; i++) {
+          if (coordinate == coordinates[i] && window - timestamps[i] < DEDUPE_WINDOWS) {
+            return Claim.DUPLICATE;
+          }
+        }
+        if (granted == MAX_CORRECTIONS_PER_WINDOW) {
           return Claim.RATE_LIMITED;
         }
-        // 只有真正放行才记账：被额度拒掉的坐标下一窗口仍可重试，不该先占住去重位
-        slot[0] = window;
-        slot[1] = available - 1;
-        if (seen.size() >= DEDUPE_MAX) {
-          seen.clear();
-        }
-        seen.put(key, window);
+        coordinates[next] = coordinate;
+        timestamps[next] = window;
+        next = (next + 1) % HISTORY;
+        historySize = Math.min(HISTORY, historySize + 1);
+        granted++;
         return Claim.GRANTED;
       }
-    }
-
-    /** 玩家退出：清掉其槽位与去重表（随玩家数有界，不跨会话残留）。 */
-    void clearPlayer(UUID player) {
-      if (player == null) {
-        return;
-      }
-      slots.remove(player);
-      recent.remove(player);
-    }
-
-    /** 当前有槽位的玩家数（诊断/测试用）。 */
-    int trackedPlayers() {
-      return slots.size();
     }
   }
 }
