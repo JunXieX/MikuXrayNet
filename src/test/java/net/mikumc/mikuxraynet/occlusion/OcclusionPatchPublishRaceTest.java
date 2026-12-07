@@ -255,6 +255,60 @@ class OcclusionPatchPublishRaceTest {
   }
 
   @Test
+  void firstColumnBuildRetainsAllChangesBeforeGeometryExists() {
+    var store = new OcclusionStore();
+    long[] stamp = store.patchStamps(-2, -4, 3, 1);
+    patchForty(store, false);
+    assertNull(store.section(-2, -4, 3), "未建表时保持未知，不据补丁猜其余格");
+    store.restoreColumn(-2, -4, 3, new SectionOcclusion[] {SolidOcclusion.INSTANCE}, stamp);
+    assertForty(store, false);
+    assertTrue(store.section(-2, -4, 3).isOccludingLocal(15, 15, 15), "未改格沿用快照");
+  }
+
+  @Test
+  void cacheFillRetainsAllChangesBeforeGeometryExists() {
+    var store = new OcclusionStore();
+    patchForty(store, true);
+    assertNull(store.section(-2, -4, 3));
+    assertEquals(1, store.restoreMissingColumn(-2, -4, 3,
+        new SectionOcclusion[] {EmptyOcclusion.INSTANCE}));
+    assertForty(store, true);
+    assertFalse(store.section(-2, -4, 3).isOccludingLocal(15, 15, 15));
+  }
+
+  @Test
+  void aSecondStalePublishCannotEraseLargePatch() {
+    var store = new OcclusionStore();
+    store.replaceSection(-2, -4, 3, SolidOcclusion.INSTANCE);
+    patchForty(store, false);
+    long[] stamp = store.patchStamps(-2, -4, 3, 1);
+    SectionOcclusion[] old = {SolidOcclusion.INSTANCE};
+    store.restoreColumn(-2, -4, 3, old, stamp);
+    store.restoreColumn(-2, -4, 3, old, stamp);
+    assertForty(store, false);
+  }
+
+  private static void patchForty(OcclusionStore store, boolean value) {
+    int[] xs = new int[40], ys = new int[40], zs = new int[40];
+    boolean[] values = new boolean[40];
+    for (int i = 0; i < xs.length; i++) {
+      xs[i] = -32 + (i & 15);
+      ys[i] = -64 + (i >> 4);
+      zs[i] = 51;
+      values[i] = value;
+    }
+    assertEquals(xs.length, store.setBlocksOccluding(xs, ys, zs, values, xs.length));
+  }
+
+  private static void assertForty(OcclusionStore store, boolean value) {
+    SectionOcclusion live = store.section(-2, -4, 3);
+    assertNotNull(live);
+    for (int i = 0; i < 40; i++) {
+      assertEquals(value, live.isOccludingLocal(i & 15, i >> 4, 3), "补丁格 " + (i + 1));
+    }
+  }
+
+  @Test
   void removeColumnDropsReplayTable() {
     OcclusionStore store = new OcclusionStore();
     store.setBlockOccluding(1, 1 * 16 + 2, 3, false);
