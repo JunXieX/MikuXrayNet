@@ -148,21 +148,9 @@ public final class DiskCacheStore implements AutoCloseable {
      */
     private long pendingBytes;
 
-    /**
-     * 每个 bucket 已计入 {@link #pendingBytes} 的整桶编码长度（只有磁盘线程访问）。
-     *
-     * <p><b>为什么按记录而不是按负载记账</b>：flush 追加的是<b>整条记录</b>（含 8 字节记录头 + 编码后的槽位），
-     * 本次 payload 长度累加进 {@link #pendingBytes}，严重低估了实际会写入文件的字节数——文件早已冲破
-     * {@code max-file-size-mb}，上限判定却迟迟不触发、压缩回收也被一并推迟。改为：每次写入把「该桶整桶
-     * 编码长度」相对上次的增量并入 {@link #pendingBytes}，使上限判定反映真正会被 append 的数据量。
-     *
-     * <p><b>按需分配</b>：只读句柄（重启后命中读路径是缓存的常态）从不写入，因此永远不需要这张
-     * 1024 项 / 8 KB 的 long 表。改为首次写入时才分配，省下每个只读句柄的这部分常驻内存
-     * （{@code max-region-files} 较大时按句柄数线性叠加）。
-     */
+    /** 仅设置单文件上限时按需分配。同槽覆盖只记最新一份，否则会重复消耗额度。 */
     private long[] pendingBucketBytes;
 
-    /** per-bucket 待落盘记账表；首次写入时分配（见字段说明）。 */
     private long[] pendingBucketBytes() {
       long[] table = this.pendingBucketBytes;
       if (table == null) {
@@ -673,40 +661,28 @@ public final class DiskCacheStore implements AutoCloseable {
     }
     int chunkIndex = BufferedLinearV3Format.chunkIndex(chunkX, chunkZ);
     int bucket = BufferedLinearV3Format.bucketIndex(chunkIndex);
-    // per-bucket 待落盘记账表按需分配：只读句柄从不需要它（见 Handle#pendingBucketBytes 字段说明）。
-    // 这里取一次局部引用，下面的判定与记账共用同一张表。
-    long[] pendingBucketBytes = handle.pendingBucketBytes();
-    // 单文件上限：既看已落盘字节，也看尚未 append 的待落盘字节，并<b>把本次写入会引起的该桶编码增量
-    // 一并投影进去</b>。bucket 是整块追加的，若只看「写入之前的待落盘字节」（旧实现），本次写入可新增
-    // 整整一个桶的字节，于是上限随时可能被顶破（默认 16 MiB 上限下实测可到数十 MB）。
-    // 投影口径与下方记账用的 encodedBucketSizeEstimate 完全一致，故判定与记账不会漂移。
-    long projectedBucketBytes = handle.file.encodedBucketSizeEstimateAfterPut(chunkIndex, payload.length);
-    long projectedFileBytes = handle.file.sizeBytes() + handle.pendingBytes
-        - pendingBucketBytes[bucket] + projectedBucketBytes;
-    if (maxFileSizeBytes > 0 && projectedFileBytes >= maxFileSizeBytes) {
-      stats.rejectedBySize.increment();
-      return;
+    long[] budget = null;
+    long projected = 0L;
+    if (maxFileSizeBytes > 0) {
+      budget = handle.pendingBucketBytes();
+      projected = handle.file.encodedBucketSizeEstimateAfterPut(chunkIndex, payload.length);
+      if (handle.file.sizeBytes() + handle.pendingBytes - budget[bucket] + projected >= maxFileSizeBytes) {
+        stats.rejectedBySize.increment();
+        return;
+      }
     }
 
     BufferedLinearV3Format.Entry entry =
         new BufferedLinearV3Format.Entry(0L, writtenAt, fingerprint, payload);
-    if (!handle.file.bucketRawLengthFitsAfterPut(chunkIndex, payload.length)) {
-      // 加入本条后该桶的原始长度会超过读取侧上界（BufferedLinearV3Format#MAX_RAW_SIZE）：读取时整桶会被
-      // 判为损坏、整桶当空。写入侧先行拒绝（计入既有大小拒绝计数），避免「写成功却读不回」的不对称。
-      stats.rejectedBySize.increment();
-      return;
-    }
     boolean replaced = handle.file.put(chunkIndex, entry);
     if (!replaced) {
       handle.accountedEntries++;
       approximateEntries.incrementAndGet();
     }
-    // 该负载会在 flushDirty 时随所属 bucket <b>整块</b> append：按「该桶整桶编码长度」的增量记账，
-    // 而不是只加本次 payload 长度——bucket 是整块追加的，后者会严重低估上限判定所需的数据量。
-    // 桶重写产生的旧副本计入垃圾，由压缩回收。
-    long bucketBytes = handle.file.encodedBucketSizeEstimate(bucket);
-    handle.pendingBytes += bucketBytes - pendingBucketBytes[bucket];
-    pendingBucketBytes[bucket] = bucketBytes;
+    if (budget != null) {
+      handle.pendingBytes += projected - budget[bucket];
+      budget[bucket] = projected;
+    }
   }
 
   /** 维护任务：落盘 → 压缩回收 → 关闭闲置句柄（全部在磁盘线程执行）。 */

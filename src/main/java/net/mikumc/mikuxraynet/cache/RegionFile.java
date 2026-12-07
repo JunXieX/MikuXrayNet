@@ -677,66 +677,11 @@ final class RegionFile implements AutoCloseable {
     return replaced;
   }
 
-  /**
-   * 预判：把一条 {@code payloadLength} 字节的条目写入 {@code chunkIndex} 后，该桶编码后的<b>原始</b>字节
-   * 长度是否仍不超过读取侧上界 {@link BufferedLinearV3Format#MAX_RAW_SIZE}。
-   *
-   * <p><b>为什么写入侧要判</b>：读取侧对 {@code rawLength} 超过该上界的桶一律判为损坏、整桶当空；写入侧
-   * 若不先行拦下就可能撑出超限的桶，表现为「写成功却读不回」。当前布局一桶一条（{@code BUCKET_SHIFT=0}），
-   * 单条 ≤ 16 MiB + 记录头恒不超过 32 MiB 上界，本判定是读写同口径的护栏（防 {@code BUCKET_SHIFT} 变更回归）。
-   * 这里复用与读取侧<b>同一个常量</b>，越界即由调用方按既有拒绝路径丢弃本次写入。
-   */
-  boolean bucketRawLengthFitsAfterPut(int chunkIndex, int payloadLength) {
-    if (lockUnavailable) {
-      return true; // 该文件已停用：调用方本就跳过写入，这里不制造额外拒绝
-    }
-    if (compacting) {
-      // 整文件重写进行中：本方法要 ensureLoaded（触碰槽位状态），必须避让。
-      // 返回 true（不制造额外拒绝）——真正的写会被 put 的压缩避让挡下，语义一致。
-      return true;
-    }
-    BufferedLinearV3Format.Entry[] bucketSlots = ensureLoaded(bucketIndex(chunkIndex));
-    int current = BufferedLinearV3Format.encodedBucketLength(bucketSlots);
-    BufferedLinearV3Format.Entry existing = bucketSlots[slotInBucket(chunkIndex)];
-    int existingBytes = existing == null || existing.payload() == null || existing.payload().length == 0
-        ? Integer.BYTES
-        : BufferedLinearV3Format.entryEncodedLength(existing.payload().length);
-    long projected = (long) current - existingBytes
-        + BufferedLinearV3Format.entryEncodedLength(payloadLength);
-    return projected <= BufferedLinearV3Format.MAX_RAW_SIZE;
-  }
-
-  /**
-   * 预判：把一条 {@code payloadLength} 字节的条目写入 {@code chunkIndex} 后，该桶落盘追加时的字节估算
-   * （{@code 8} 字节桶头 + 整桶编码长度，口径与 {@link #encodedBucketSizeEstimate(int)} 完全一致）。
-   *
-   * <p><b>为什么需要它</b>：{@code DiskCacheStore} 的单文件大小上限原先「先写后记账」——判定用的是写入
-   * <b>之前</b>的待落盘字节，而本次写入会新增整整一个 bucket 的编码长度（bucket 是整块追加的），
-   * 于是「上限 × 1」随时可能被整整一个桶顶破（默认 16 MiB 上限下实测可到数十 MB）。本方法把该增量
-   * 在写入前投影出来，使上限真正成立。与 {@link #bucketRawLengthFitsAfterPut} 共用同一套投影口径
-   * （同一个 {@code existingBytes} 与 {@code entryEncodedLength} 算法），两处不会漂移。
-   *
-   * @return 投影后的追加字节估算；文件已因跨进程锁被停用时返回 {@code 0}
-   *         （调用方本就跳过写入，不制造额外拒绝）
-   */
+  /** 0x06 每桶恰好一个槽：覆盖后的原始长度只与新负载有关。 */
   long encodedBucketSizeEstimateAfterPut(int chunkIndex, int payloadLength) {
-    if (lockUnavailable) {
-      return 0L;
-    }
-    if (compacting) {
-      // 整文件重写进行中：本方法要 ensureLoaded（触碰槽位状态），必须避让。返回 0 让大小判定退化为
-      // 「本次记账为 0」，随后 put 也会被压缩避让挡下——不会产生错误的接受/拒绝判定。
-      return 0L;
-    }
-    BufferedLinearV3Format.Entry[] bucketSlots = ensureLoaded(bucketIndex(chunkIndex));
-    long current = BufferedLinearV3Format.encodedBucketLength(bucketSlots);
-    BufferedLinearV3Format.Entry existing = bucketSlots[slotInBucket(chunkIndex)];
-    int existingBytes = existing == null || existing.payload() == null || existing.payload().length == 0
-        ? Integer.BYTES
-        : BufferedLinearV3Format.entryEncodedLength(existing.payload().length);
-    long projectedRaw = current - existingBytes
-        + BufferedLinearV3Format.entryEncodedLength(payloadLength);
-    return 8L + projectedRaw;
+    // 先装载目标槽：驱逐其它脏槽可能会追加到文件，调用方随后才能读取最新的 sizeBytes()。
+    ensureLoaded(bucketIndex(chunkIndex));
+    return 2L * Integer.BYTES + BufferedLinearV3Format.entryEncodedLength(payloadLength);
   }
 
   /**
@@ -1063,25 +1008,6 @@ final class RegionFile implements AutoCloseable {
   /** 垃圾字节数（旧 bucket 副本，压缩回收可释放）。 */
   long garbageBytes() {
     return garbageBytes;
-  }
-
-  /**
-   * 该桶若此刻落盘、追加到文件尾的字节长度估算（= 8 字节桶头 + 整桶编码长度）。
-   *
-   * <p>用的是<b>未压缩</b>长度：真实 append 的是压缩后的字节，用未压缩长度是保守上界（只会让「单文件
-   * 大小上限」更早触发，绝不放过超限增长）。供 {@code DiskCacheStore} 的待落盘记账使用（bucket 是整块
-   * 追加的，必须按整桶而非单条负载估算）。
-   */
-  long encodedBucketSizeEstimate(int bucket) {
-    if (lockUnavailable) {
-      return 0L;
-    }
-    if (compacting) {
-      // 整文件重写进行中：槽位数组正被压缩线程重建，读它没有意义也不安全。返回 0 表示「本次无待落盘增量」
-      // （对应的 put 同样被避让挡下，不会出现「记了 0 却真的写进去了」）。
-      return 0L;
-    }
-    return 8L + BufferedLinearV3Format.encodedBucketLength(slots[bucket]);
   }
 
   boolean isDirty() {

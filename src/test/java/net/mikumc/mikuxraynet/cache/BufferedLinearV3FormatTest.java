@@ -336,6 +336,15 @@ class BufferedLinearV3FormatTest {
   }
 
   @Test
+  void largestAcceptedSlotFitsTheV6Decoder() {
+    assertEquals(1, BufferedLinearV3Format.BUCKET_SIZE,
+        "0x06 的文件预算按每条追加记录一个槽位计算");
+    assertTrue(BufferedLinearV3Format.entryEncodedLength(BufferedLinearV3Format.MAX_PAYLOAD_SIZE)
+        <= BufferedLinearV3Format.MAX_RAW_SIZE,
+        "最大合法负载连同槽位前缀和条目头必须能读回");
+  }
+
+  @Test
   void chunkIndexMappingMatchesRegionLayout() {
     assertEquals(0, BufferedLinearV3Format.chunkIndex(0, 0));
     assertEquals(31, BufferedLinearV3Format.chunkIndex(31, 0));
