@@ -1,5 +1,7 @@
 package net.mikumc.mikuxraynet.occlusion;
 
+import java.util.Arrays;
+import java.util.LinkedHashMap;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.IntPredicate;
@@ -47,60 +49,58 @@ public final class OcclusionStore implements OcclusionRay.Lookup {
    */
   private final ConcurrentHashMap<Long, Long> patchStamps = new ConcurrentHashMap<>();
 
-  /**
-   * 每段「最近被补丁改过的格」回放表：整列建表 / 缺失段回填之后重放一次，消除「包序列化 → 取补丁戳快照」
-   * 这段窗口（戳比较只能发现快照<b>之后</b>的补丁；落在解码几何与快照之间的补丁戳值相同、会被旧几何覆盖）。
-   *
-   * <p>回放语义：补丁是服务端下发的「该格最新真值」；建表用的是更早的区块包几何。发布后重放最近补丁格，
-   * 无论快照取在何时，结果都等于「解码几何 + 其后所有补丁」——不再依赖戳快照的时点。
-   * 单段最多保留 {@value #MAX_REPLAY_CELLS} 个<b>不同</b>格（同格重复改写原地更新）；超出说明该段被大面积改写，
-   * 置 {@link PatchReplay#overflow}，该段整列发布改为跳过（活表已含全部补丁）。
-   */
-  private final ConcurrentHashMap<Long, PatchReplay> patchReplay = new ConcurrentHashMap<>();
-
-  /** 单段回放表容量（见 {@link #patchReplay}）。 */
-  private static final int MAX_REPLAY_CELLS = 32;
-
-  /**
-   * 全局回放表条目上限：单段约 32 格（long[32]+boolean[32] ≈ 450 B），无上限时活跃服可达数万段、
-   * 常驻数十 MB。超过上限按「最早创建」淘汰（FIFO：复用不续期，热段与冷段一视同仁；下界保护：淘汰后该段丢失回放能力，最坏退化为
-   * 戳比较，方向仍是既有行为，不会更差）。
-   */
+  // 同一旧几何可能由多个玩家的工作任务先后发布。成功回放不消费记录；按段卸载或按插入序回收。
   private static final int MAX_REPLAY_SECTIONS = 8192;
+  private final LinkedHashMap<Long, PatchReplay> patchReplay = new LinkedHashMap<>(); // writeMutex 内访问
 
-  /**
-   * 回放条目的插入顺序（配合 {@link #MAX_REPLAY_SECTIONS} 做 FIFO 淘汰）。
-   *
-   * <p>全部访问都在 {@link #writeMutex} 内，故用 {@link java.util.ArrayDeque}：它的 {@code size()} 是 O(1)，
-   * 而 {@code ConcurrentLinkedQueue#size()} 是遍历计数——淘汰判据每建一个条目都要读一次，用后者会在
-   * 封包线程持锁期间走完整条 8192 队列（实测 80~200 µs/次）。
-   *
-   * <p>队列里存条目本身（而不是裸键）：{@code removeColumn} 摘掉表条目时不会同步摘队列，裸键的旧位置被
-   * poll 到时会按 key 删掉「同段后来重建的新条目」，使热段失去回放保护。存条目后按
-   * {@code remove(key, entry)} 只删同一实例，陈旧位置被跳过即可。
-   */
-  private final java.util.ArrayDeque<PatchReplay> replayOrder = new java.util.ArrayDeque<>();
-
-  /**
-   * 单段的补丁回放条目。
-   *
-   * <p>字段可变，但<b>所有读写点都在 {@link #writeMutex} 内</b>（补丁、回放、溢出清理、摘除），因此不再
-   * 额外加自身监视器——那只是为「万一某天有人在锁外访问」预留的复杂度，而锁外访问本身就是 bug。
-   */
+  /** 每格只需区分未改、改为空、改为遮挡。每页两层 Y，按需分配。 */
   private static final class PatchReplay {
-    /** 该条目所属的 section 键（淘汰时用于两参 {@code remove(key, entry)} 的身份校验）。 */
-    final long key;
-    final long[] coords = new long[MAX_REPLAY_CELLS];
-    final boolean[] occluding = new boolean[MAX_REPLAY_CELLS];
-    int size;
-    /**
-     * 该段补丁格数超过容量：回放表已不完整，不能再拿它修正旧几何。
-     * 置位后该段的整列发布改为<b>跳过</b>（活表已含全部补丁，跳过即正确），避免「发布旧几何 + 部分回放」。
-     */
-    boolean overflow;
+    private static final int WORDS_PER_PAGE = 8;
+    private final long[][] pages = new long[BitmapOcclusion.WORD_COUNT / WORDS_PER_PAGE][];
 
-    PatchReplay(long key) {
-      this.key = key;
+    void record(int cell, boolean occluding) {
+      int word = cell >>> 6;
+      int pageIndex = word / WORDS_PER_PAGE;
+      long[] page = pages[pageIndex];
+      if (page == null) {
+        page = pages[pageIndex] = new long[2 * WORDS_PER_PAGE];
+      }
+      int slot = (word % WORDS_PER_PAGE) * 2;
+      long bit = 1L << (cell & 63);
+      page[slot] |= bit;
+      if (occluding) {
+        page[slot + 1] |= bit;
+      } else {
+        page[slot + 1] &= ~bit;
+      }
+    }
+
+    SectionOcclusion applyTo(SectionOcclusion base) {
+      long fill = base.isSolid() ? -1L : 0L;
+      long[] original = base instanceof BitmapOcclusion bitmap ? bitmap.rawWords() : null;
+      long[] merged = null;
+      for (int p = 0; p < pages.length; p++) {
+        long[] page = pages[p];
+        if (page == null) {
+          continue;
+        }
+        for (int w = 0; w < WORDS_PER_PAGE; w++) {
+          int index = p * WORDS_PER_PAGE + w;
+          long before = original == null ? fill : original[index];
+          long after = (before & ~page[2 * w]) | page[2 * w + 1];
+          if (before == after) {
+            continue;
+          }
+          if (merged == null) {
+            merged = original == null ? new long[BitmapOcclusion.WORD_COUNT] : original.clone();
+            if (fill != 0L) {
+              Arrays.fill(merged, fill);
+            }
+          }
+          merged[index] = after;
+        }
+      }
+      return merged == null ? base : BitmapOcclusion.fromOwnedWords(merged);
     }
   }
 
@@ -177,7 +177,7 @@ public final class OcclusionStore implements OcclusionRay.Lookup {
    * <p><b>测试专用豁免</b>：生产写入一律走 {@link #restoreColumn}（整列覆盖，见其 javadoc），
    * 本方法当前仅单测在用，保留以免破坏测试。
    *
-   * @param data 遮挡数据；{@code null}（该段全不遮挡）等价于 {@link #removeSection}
+   * @param data 遮挡数据；{@code null} 表示缺数据，已知全空用 {@link EmptyOcclusion#INSTANCE}
    */
   public void replaceSection(int chunkX, int sectionY, int chunkZ, SectionOcclusion data) {
     synchronized (writeMutex) {
@@ -194,7 +194,7 @@ public final class OcclusionStore implements OcclusionRay.Lookup {
    * 单格补丁：把某世界坐标方块标为遮挡/不遮挡（方块变更处调用）。
    *
    * <p>必要时升级/降级表示：全不遮挡的段被写入第一格遮挡 → 新建位图；整段全遮挡的
-   * {@link SolidOcclusion} 被清掉一格 → 降级为位图；位图清空后删除该条目。这些转换都在
+   * {@link SolidOcclusion} 被清掉一格 → 降级为位图；位图清空后保留已知空段。这些转换都在
    * {@link #writeMutex} 内完成，与并发建表不会互相覆盖。
    *
    * @param occluding 变更后该方块是否遮挡
@@ -253,14 +253,13 @@ public final class OcclusionStore implements OcclusionRay.Lookup {
           // 越界坐标：本格不写入，继续处理后面的格（整批不因一格被拒而回滚）
           continue;
         }
-        // 即时补丁：allowCreate=false —— 缺数据段不凭空建位图（显形侧会把其余格判成不遮挡，隔墙透视）。
-        // 但仍记录回放与补丁戳：区块随后建表发布时由 replayPendingCells 在「允许创建」模式下补齐。
-        applyCellLocked(key, xs[i], ys[i], zs[i], occluding[i], false);
+        // 无几何时只留补丁，不把其余格误当成已知空气。
+        applyCellLocked(key, xs[i], ys[i], zs[i], occluding[i]);
         if (replay == null || key != replayKey) {
           replayKey = key;
           replay = replayFor(key);
         }
-        recordReplayCell(replay, xs[i], ys[i], zs[i], occluding[i]);
+        replay.record(SectionOcclusion.packLocal(xs[i], ys[i], zs[i]), occluding[i]);
         applied++;
         // 段戳：同一 section 在批内只写一次（MULTI_BLOCK_CHANGE 恒为同一段，故通常只有 1 次 CHM 写）
         if (stamp == 0L) {
@@ -312,159 +311,54 @@ public final class OcclusionStore implements OcclusionRay.Lookup {
     return patchSequence.get();
   }
 
-  /**
-   * 取（必要时创建）某段的回放条目；调用方已持 {@link #writeMutex}。
-   *
-   * <p><b>为什么批量入口要按段缓存它</b>：一个 {@code MULTI_BLOCK_CHANGE} 最多 4096 格，相邻格绝大多数落在
-   * 同一段；逐格 {@code computeIfAbsent} 就是逐格一次 Long 装箱 + 一次 CHM 查找，全部落在封包线程上。
-   * 按「上一格所在段」复用后，一次批量只剩「涉及段数」次这类开销。
-   */
   private PatchReplay replayFor(long key) {
-    PatchReplay existing = patchReplay.get(key);
-    if (existing != null) {
-      return existing;
-    }
-    PatchReplay replay = new PatchReplay(key);
-    patchReplay.put(key, replay);
-    replayOrder.addLast(replay);
-    // 全局上限：按队列长度淘汰最旧段。判据不能看 patchReplay.size()——removeColumn 会摘掉表里的条目却
-    // 不会摘掉队列里的位置，用 map 大小当判据时队列只进不出（数小时可达 MB 级滞留）。
-    // 陈旧位置（该段已被摘除/重建）直接跳过；淘汰只删「队列里这一份」对应的活条目。
-    while (replayOrder.size() > MAX_REPLAY_SECTIONS) {
-      PatchReplay oldest = replayOrder.pollFirst();
-      if (oldest == null) {
-        break;
+    PatchReplay replay = patchReplay.get(key);
+    if (replay == null) {
+      if (patchReplay.size() == MAX_REPLAY_SECTIONS) {
+        patchReplay.pollFirstEntry();
       }
-      patchReplay.remove(oldest.key, oldest);
+      replay = new PatchReplay();
+      patchReplay.put(key, replay);
     }
     return replay;
   }
 
-  /** 记录一格待回放补丁（见 {@link #patchReplay}）；容量满时置溢出位。调用方已持 writeMutex。 */
-  private void recordReplayCell(PatchReplay replay, int x, int y, int z, boolean occluding) {
-    long packed = packCoordinate(x, y, z);
-    // 同一格反复改写（红石/活塞/反复挖放）只保留最新一次：否则 32 次就能把容量占满、置 overflow，
-    // 让该段此后每次发布都被跳过（几何冻结）。查重是 32 次线性比较，补丁路径完全可接受。
-    for (int i = 0; i < replay.size; i++) {
-      if (replay.coords[i] == packed) {
-        replay.occluding[i] = occluding;
-        return;
-      }
+  /** 在同一写锁内先合并后发布；无锁读取者不会看到一份尚未补齐的新几何。 */
+  private void publishSection(long key, SectionOcclusion base) {
+    if (base == null) {
+      sections.remove(key);
+    } else {
+      PatchReplay replay = patchReplay.get(key);
+      sections.put(key, replay == null ? base : replay.applyTo(base));
     }
-    if (replay.size < MAX_REPLAY_CELLS) {
-      replay.coords[replay.size] = packed;
-      replay.occluding[replay.size] = occluding;
-      replay.size++;
+    patchStamps.remove(key);
+  }
+
+  private void applyCellLocked(long key, int x, int y, int z, boolean occluding) {
+    SectionOcclusion current = sections.get(key);
+    if (current == null) {
       return;
     }
-    // 超出容量：不再记录（丢弃最旧会留下不完整集合），置溢出标志让整列发布改为跳过，
-    // 由「活表已含全部补丁」保证正确性（见 PatchReplay#overflow）。
-    replay.overflow = true;
-  }
-
-  /**
-   * 把该段最近记录的补丁格重放到活表（<b>必须在整列发布之后、且调用方持 writeMutex</b> 时调用）。
-   *
-   * <p><b>为什么需要</b>：补丁戳只有在「快照之后」又落库补丁时才会变化；而区块包是服务端更早序列化的，
-   * 落在「包序列化 → 取快照」之间的补丁戳值等于快照值、会被判成「期间无变化」→ 用解码时的旧几何整段
-   * 覆盖。回放不依赖快照时点：补丁是服务端下发的该格最新真值，发布后重放最近补丁格，结果等于
-   * 「解码几何 + 其后所有补丁」。
-   *
-   * @return 重放的格数（0 = 该段近期没有补丁）
-   */
-  private int replayPendingCells(long key, boolean allowCreate) {
-    // 不取走条目：回放是幂等的，同源旧字节可能被多个任务并发发布（多玩家同时收到同一区块）。
-    // 若首次回放后就清空，后发布者会用旧几何覆盖已修正的补丁格（该显示却多藏）。
-    // 条目由 removeColumn / clear / removeSection 清理，规模 ≈ 已加载区块里被补丁过的段数。
-    PatchReplay replay = patchReplay.get(key);
-    if (replay == null) {
-      return 0;
-    }
-    int size = replay.size;
-    for (int i = 0; i < size; i++) {
-      long packed = replay.coords[i];
-      int x = (int) (packed >> 38);
-      int y = (int) ((packed >> 26) & 0xFFF);
-      int z = (int) (packed & 0x3FFFFFF);
-      // 回放发生在整列发布之后、同一把写锁内：只有「本次确有发布几何」的段才允许创建位图；
-      // 发布值为 null（该段无数据/未加载）时不得凭空建一张只含补丁格的位图——那会让显形侧把该段
-      // 其余格判成「不遮挡」，等于隔墙透视。
-      applyCellLocked(key, x, y, z, replay.occluding[i], allowCreate);
-    }
-    return size;
-  }
-
-  /** 坐标打包（x/z 各 26 位、y 12 位；与射线/显形侧同一编码）。 */
-  private static long packCoordinate(int x, int y, int z) {
-    return ((long) (x & 0x3FFFFFF) << 38) | ((long) (y & 0xFFF) << 26) | (z & 0x3FFFFFF);
-  }
-
-  /**
-   * 写入单格补丁。<b>调用方必须已持有 {@link #writeMutex}</b>。
-   *
-   * <p>抽出来是为了让单格入口与批量入口共用同一套「取旧值 → 表示升降级 → 写回」逻辑：批量入口要在
-   * 一个临界区内连续写多格，不能再逐格加锁。
-   *
-   * <p>键由调用方用带校验的 {@link SectionKey#packSection} 算出（而非无校验的 {@link SectionKey#packUnchecked}）：
-   * 包里的坐标一旦越出 28 位水平 / 8 位 sectionY 范围，{@code packUnchecked} 会按位截断成<b>另一个 section
-   * 的键</b>，把补丁静默写到错误的几何上。调用方按「本格被拒」计数并跳过，故显式拒绝是安全方向。
-   */
-  private boolean applyCellLocked(long key, int x, int y, int z, boolean occluding,
-      boolean allowCreate) {
-    int localX = x & SectionOcclusion.LOCAL_MASK;
-    int localY = y & SectionOcclusion.LOCAL_MASK;
-    int localZ = z & SectionOcclusion.LOCAL_MASK;
-
-    SectionOcclusion current = sections.get(key);
-    // 「无该段数据」（null）与「已知该段全不遮挡」（{@link EmptyOcclusion} 共享快路径）在语义上都等价于
-    // 「零个遮挡位」——空段既可能是「从未建表」，也可能是「建表时判为全不遮挡」或「位图被清空后回落」。
-    // 两者必须同路径处理：否则对 EmptyOcclusion 走到下面的 (BitmapOcclusion) 强转会抛 ClassCastException，
-    // 被 applyPatches 当成「补丁失败」吞掉——于是「在空气段里新放置的遮挡方块」永远进不了位图。
-    // 方向性：该格漏记为遮挡 = 实体射线少算一格遮挡（少藏，安全侧），但显形侧会据此把该方块后方
-    // 本不可见的坐标误判为可见而还原（偏漏防）。故按「零遮挡位」统一处理，保证位图与真实世界一致。
-    if (current == null) {
-      // 从未建表：即时补丁绝不能凭空造一张「只有这一格遮挡」的位图——显形侧把「无数据」当遮挡
-      // （严格方向），而「有数据」的段按位判定；凭空建位图会让该段其余 4095 格从「遮挡」变成
-      // 「不遮挡」，墙后的伪装矿随即被还原，等于隔墙透视。
-      // 但「建表发布时的回放」必须允许创建：此刻整列即将被覆盖，回放的目的正是把窗口内的补丁
-      // 补进新几何；不建就会把补丁丢掉（该显示却多藏）。两者用 allowCreate 区分。
-      if (!allowCreate || !occluding) {
-        return false;
-      }
-      BitmapOcclusion created = new BitmapOcclusion();
-      created.setOccluding(localX, localY, localZ, true);
-      sections.put(key, created);
-      return true;
-    }
+    BitmapOcclusion bitmap;
     if (current.isEmpty()) {
-      // 已知全不遮挡（空气段）里新放置遮挡方块：建位图是正确的，整段语义仍是「有数据、按位判定」。
       if (!occluding) {
-        return true; // 已是目标状态：无需写入，但口径明确、算「已处理」
+        return;
       }
-      BitmapOcclusion created = new BitmapOcclusion();
-      created.setOccluding(localX, localY, localZ, true);
-      sections.put(key, created);
-      return true;
-    }
-
-    if (current.isSolid()) {
+      bitmap = new BitmapOcclusion();
+    } else if (current.isSolid()) {
       if (occluding) {
-        return true; // 已全遮挡，无需改动
+        return;
       }
-      BitmapOcclusion downgraded = BitmapOcclusion.solid();
-      downgraded.setOccluding(localX, localY, localZ, false);
-      sections.put(key, downgraded);
-      return true;
+      bitmap = BitmapOcclusion.solid();
+    } else {
+      bitmap = (BitmapOcclusion) current;
     }
-
-    BitmapOcclusion bitmap = (BitmapOcclusion) current;
-    bitmap.setOccluding(localX, localY, localZ, occluding);
+    bitmap.setOccluding(x, y, z, occluding);
     if (bitmap.isEmpty()) {
-      // 位图清空 = 已知该段全不遮挡：换成共享空快路径（而不是删条目——删掉会退化成「未知」，
-      // 既浪费日后重建、又会让覆盖率指标误报「缺数据」）
       sections.put(key, EmptyOcclusion.INSTANCE);
+    } else if (bitmap != current) {
+      sections.put(key, bitmap);
     }
-    return true;
   }
 
   /**
@@ -526,40 +420,15 @@ public final class OcclusionStore implements OcclusionRay.Lookup {
           continue;
         }
         long key = SectionKey.packSection(chunkX, sectionY, chunkZ);
-        PatchReplay pending = patchReplay.get(key);
-        if (pending != null && pending.overflow && sections.get(key) != null) {
-          // 该段补丁格超过回放容量且活表确有数据：回放表不完整，不能再用旧几何覆盖（活表已含全部补丁）。
-          // 跳过后活表即最新，清空回放表（含 overflow）以免此后永久跳过发布（几何冻结）。
-          pending.size = 0;
-          pending.overflow = false;
-          patchReplay.remove(key);
-          skipped++;
-          continue;
-        }
         if (stamps != null && i < stamps.length) {
           Long current = patchStamps.get(key);
-          // 必须同时满足「活表有该段」：打断类补丁在无数据段上不建条目、只留戳；
-          // 若此时也跳过，该段会永久留空（显形侧「缺数据 = 遮挡」→ 整段矿不显形）。
           if (current != null && current.longValue() != stamps[i] && sections.get(key) != null) {
+            // 已建表的段在快照后收到过补丁，活表已有最新值。
             skipped++;
-            // 跳过旧几何覆盖；但「解码 → 取快照」窗口内的补丁不在戳差异里，仍要回放（幂等）。
-            // 该分支要求活表已有数据（见上面的 `sections.get(key) != null`），因此允许创建是安全的。
-            replayPendingCells(key, true);
             continue;
           }
         }
-        SectionOcclusion data = column[i];
-        if (data == null) {
-          sections.remove(key);
-        } else {
-          sections.put(key, data);
-        }
-        // 发布成功后该段已是最新几何，旧戳不再需要——不清会让戳表随「补丁过的段」无界增长
-        patchStamps.remove(key);
-        // 再回放「解码 → 取快照」窗口内落库的补丁格：戳比较发现不了这段，回放保证其不被旧几何覆盖。
-        // 只有发布值非 null（本段确有几何）才允许回放创建位图；发布值为 null 说明该段无数据，
-        // 补丁应丢弃（缺数据保持缺数据）。
-        replayPendingCells(key, data != null);
+        publishSection(key, column[i]);
       }
     }
     return skipped;
@@ -599,26 +468,10 @@ public final class OcclusionStore implements OcclusionRay.Lookup {
           continue;
         }
         long key = SectionKey.packSection(chunkX, sectionY, chunkZ);
-        PatchReplay pending = patchReplay.get(key);
-        if (pending != null && pending.overflow && sections.get(key) != null) {
-          // 活表确有数据：回放表不完整不能覆盖；清空该段回放表避免此后永久跳过
-          pending.size = 0;
-          pending.overflow = false;
-          patchReplay.remove(key);
+        if (sections.get(key) != null || column[i] == null) {
           continue;
         }
-        if (sections.get(key) != null) {
-          continue; // 已有活数据：可能含更晚的补丁，绝不覆盖
-        }
-        SectionOcclusion data = column[i];
-        if (data == null) {
-          continue; // 负载里该段「无数据」= 无需补
-        }
-        sections.put(key, data);
-        patchStamps.remove(key);
-        // 缓存负载是更早的几何：回放该段近期补丁格，避免「无活数据期间被补丁改过的格」被旧几何覆盖
-        // （含打断类补丁——不建条目、只留戳的那种）。该段刚写入真实几何，允许回放创建位图。
-        replayPendingCells(key, true);
+        publishSection(key, column[i]);
         filled++;
       }
     }
@@ -670,7 +523,6 @@ public final class OcclusionStore implements OcclusionRay.Lookup {
       sections.clear();
       patchStamps.clear();
       patchReplay.clear();
-      replayOrder.clear();
     }
   }
 

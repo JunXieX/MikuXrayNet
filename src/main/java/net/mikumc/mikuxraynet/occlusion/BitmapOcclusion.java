@@ -77,6 +77,15 @@ public final class BitmapOcclusion implements SectionOcclusion {
     this.occludingCount = count;
   }
 
+  /** 接管尚未发布的合并结果；调用方交出数组后不再修改。 */
+  static SectionOcclusion fromOwnedWords(long[] words) {
+    BitmapOcclusion result = new BitmapOcclusion(words);
+    if (result.isEmpty()) {
+      return EmptyOcclusion.INSTANCE;
+    }
+    return result.occludingCount == BLOCK_COUNT ? SolidOcclusion.INSTANCE : result;
+  }
+
   /** 全遮挡位图（全 1）。一般不用它——全遮挡请直接用 {@link SolidOcclusion#INSTANCE}。 */
   public static BitmapOcclusion solid() {
     long[] filled = new long[WORD_COUNT];

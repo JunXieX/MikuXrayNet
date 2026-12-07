@@ -225,12 +225,11 @@ class OcclusionPatchPublishRaceTest {
   }
 
   @Test
-  void replayOverflowSkipsPublishInsteadOfPartialReplay() {
-    // 单段补丁格数超过回放容量（32）：回放表不完整，不能「发布旧几何 + 部分回放」，
-    // 必须整段跳过发布（活表已含全部补丁），并在跳过后清掉回放表，避免此后永久跳过（几何冻结）。
+  void largePatchAfterSnapshotKeepsTheLiveSection() {
     OcclusionStore store = new OcclusionStore();
     store.restoreColumn(CHUNK_X, MIN_SECTION_Y, CHUNK_Z, new SectionOcclusion[] {
         EmptyOcclusion.INSTANCE, SolidOcclusion.INSTANCE, EmptyOcclusion.INSTANCE}, null);
+    long[] stamps = store.patchStamps(CHUNK_X, MIN_SECTION_Y, CHUNK_Z, SECTION_COUNT);
     int cells = 40;
     int[] xs = new int[cells];
     int[] ys = new int[cells];
@@ -244,11 +243,10 @@ class OcclusionPatchPublishRaceTest {
     }
     assertEquals(cells, store.setBlocksOccluding(xs, ys, zs, occluding, cells), "40 格补丁都应生效");
 
-    long[] stamps = store.patchStamps(CHUNK_X, MIN_SECTION_Y, CHUNK_Z, SECTION_COUNT);
     int skipped = store.restoreColumn(CHUNK_X, MIN_SECTION_Y, CHUNK_Z, new SectionOcclusion[] {
         EmptyOcclusion.INSTANCE, SolidOcclusion.INSTANCE, EmptyOcclusion.INSTANCE}, stamps);
 
-    assertEquals(1, skipped, "回放表溢出的段必须跳过整列发布（活表已含全部补丁）");
+    assertEquals(1, skipped, "快照后修改的已知段必须保留活表");
     SectionOcclusion live = store.section(0, 1, 0);
     assertNotNull(live);
     assertFalse(live.isOccludingLocal(0, 0, 3), "溢出的段不得被旧几何覆盖");
