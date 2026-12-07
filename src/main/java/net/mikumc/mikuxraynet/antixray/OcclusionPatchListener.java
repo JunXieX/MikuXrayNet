@@ -294,27 +294,18 @@ public final class OcclusionPatchListener extends PacketAdapter {
     plugin.getLogger().fine("遮挡位图方块补丁已启用：出站方块变更即时同步进遮挡位图");
   }
 
-  /**
-   * 释放池中缓冲（插件停用时调用）。
-   *
-   * <p>缓冲已是<b>类静态有界并发池</b>（不再用 ThreadLocal）：池只被本类加载器持有，随插件卸载回收；
-   * {@code clear()} 即全部释放，不再存在「只能清调用线程那一份」的残留。
-   */
-  public static void releasePooledBuffers() {
-    PATCH_BUFFERS.clear();
-  }
-
-  /** 注销监听器；可重复调用，异常安全。 */
+  /** 注销方块补丁监听器并释放它的解析缓冲。 */
   public void stop() {
     lastWorlds.clear();
-    if (!registered) {
-      return;
-    }
-    registered = false;
     try {
-      protocolManager.removePacketListener(this);
+      if (registered) {
+        registered = false;
+        protocolManager.removePacketListener(this);
+      }
     } catch (Throwable throwable) {
       plugin.getLogger().log(Level.WARNING, "注销遮挡位图方块补丁监听器时出现异常（通常可忽略）", throwable);
+    } finally {
+      PATCH_BUFFERS.clear();
     }
   }
 

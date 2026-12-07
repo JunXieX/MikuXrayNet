@@ -212,6 +212,7 @@ class ThrottlePipelineTest {
   void absentProtocolLibDoesNotBreakCleanupOfUnregisteredModules() throws Exception {
     URL classes = ThrottlePipeline.class.getProtectionDomain().getCodeSource().getLocation();
     String bandwidth = ThrottlePipeline.class.getPackageName() + ".";
+    String antiXray = "net.mikumc.mikuxraynet.antixray.";
     // 保留 Paper 的接口，仅在真正装载带宽代码的类加载器中隐藏可选库。
     try (var isolated = new URLClassLoader(new URL[] {classes}, getClass().getClassLoader()) {
       @Override
@@ -219,7 +220,7 @@ class ThrottlePipelineTest {
         if (name.startsWith("com.comphenix.protocol.")) {
           throw new ClassNotFoundException(name);
         }
-        if (!name.startsWith(bandwidth)) {
+        if (!name.startsWith(bandwidth) && !name.startsWith(antiXray)) {
           return super.loadClass(name, resolve);
         }
         synchronized (getClassLoadingLock(name)) {
@@ -242,6 +243,12 @@ class ThrottlePipelineTest {
       type.getMethod("stop").invoke(pipeline);
       type.getMethod("stop").invoke(pipeline);
       assertEquals(false, type.getMethod("cleanupIncomplete").invoke(pipeline));
+
+      // 停服即使从未装配反矿透，也要清当前线程；这个入口不得解析可选的 PacketAdapter。
+      Class<?> revealer = isolated.loadClass(antiXray + "ProximityRevealer");
+      var lookup = java.lang.invoke.MethodHandles.publicLookup();
+      var clear = lookup.findStatic(revealer, "clearThreadLocals", java.lang.invoke.MethodType.methodType(void.class));
+      org.junit.jupiter.api.Assertions.assertDoesNotThrow(() -> { clear.invokeExact(); });
     }
   }
 

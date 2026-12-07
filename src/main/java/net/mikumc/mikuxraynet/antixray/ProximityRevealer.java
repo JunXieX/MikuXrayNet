@@ -2125,22 +2125,11 @@ public final class ProximityRevealer implements Listener {
     return false;
   }
 
-  /**
-   * 释放当前线程上「邻近显形侧」全部线程本地复用实例（插件停用 / 热重载时由
-   * {@code AntiXrayRuntime#stopForDisable} 调用）。
-   *
-   * <p>涉及：{@link ChunkKey.Probe}、{@link BitmapVisibility} 的判定器、
-   * {@link ProximitySelector} 的候选点缓冲、{@link BlockChangeRevealListener} 的去重 / 解析缓冲。
-   * ThreadLocal 条目挂在<b>线程</b>的 ThreadLocalMap 上，而主线程 / Folia 区域线程 / netty 事件循环
-   * 线程都比插件活得久：停用或热重载后旧实例会经这些条目钉住旧类加载器，直到线程下次访问
-   * ThreadLocalMap 才被惰性 expunge。这里只能清「调用线程」这一份（其它线程无法从这里枚举），
-   * 至少保证停用线程自己不再持有旧实例。
-   */
+  /** 只清调用线程的显形缓存；协议监听器的共享缓冲由监听器停用时清理。 */
   public static void clearThreadLocals() {
     ChunkKey.Probe.clearThreadLocals();
     BitmapVisibility.clearThreadLocals();
     ProximitySelector.clearThreadLocals();
-    BlockChangeRevealListener.releasePooledBuffers();
   }
 
   /**

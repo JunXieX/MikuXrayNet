@@ -149,14 +149,16 @@ public final class BlockChangeRevealListener extends PacketAdapter {
         }
       }
     }
-    if (!registered) {
-      return;
-    }
-    registered = false;
     try {
-      protocolManager.removePacketListener(this);
+      if (registered) {
+        registered = false;
+        protocolManager.removePacketListener(this);
+      }
     } catch (Throwable throwable) {
       plugin.getLogger().log(Level.WARNING, "注销方块变更观察监听器时出现异常（通常可忽略）", throwable);
+    } finally {
+      SeenScratch.releaseAll();
+      ParseScratch.releaseAll();
     }
   }
 
@@ -358,7 +360,7 @@ public final class BlockChangeRevealListener extends PacketAdapter {
    * 去重 scratch（类静态有界池复用，避免为每个 section 新分配一个 {@code boolean[4096]}）：
    * 用「代次戳数组」而非每次清零的布尔数组——同一 16³ 槽位只记一个 {@code stamp[slot] == generation}
    * 即视为已见，换一个 section 只递增代次，无需清空 4096 个槽。acquire/release 成对、单回调独占，
-   * netty 与 BlockUndo 两类线程先后取用同一池实例均安全（见 {@link #releasePooledBuffers()}）。
+   * netty 与 BlockUndo 两类线程先后取用同一池实例均安全。
    */
   private static final class SeenScratch {
 
@@ -471,19 +473,6 @@ public final class BlockChangeRevealListener extends PacketAdapter {
     private SectionBuffer bufferAt(int index) {
       return buffers.get(index);
     }
-  }
-
-  /**
-   * 释放两处复用缓冲池（{@link SeenScratch} 的去重戳表与 {@link ParseScratch} 的解析缓冲）。
-   *
-   * <p>两处缓冲已<b>不用 ThreadLocal</b>：改用类静态的有界并发池 + acquire/release 成对使用。
-   * 原因：ThreadLocal 条目挂在长生存的 netty 事件循环线程上，停用/热重载后旧实例会经条目钉住旧类加载器；
-   * 池只被本类的类加载器持有，随插件卸载一起回收，停用时 clear 即可立即释放。
-   * 由 {@link ProximityRevealer#clearThreadLocals()} 汇入。
-   */
-  static void releasePooledBuffers() {
-    SeenScratch.releaseAll();
-    ParseScratch.releaseAll();
   }
 
   /**

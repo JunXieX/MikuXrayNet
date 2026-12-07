@@ -625,18 +625,9 @@ public final class AntiXrayRuntime {
       workPool.close();
       workPool = null;
     }
-    // 工作池已关：本线程之后不会再借还区块 scratch，顺手丢掉当前线程的 ThreadLocal 复用缓存。
-    // 只在停用 / 热重载时调用——ThreadLocal 条目不会随工作池重建自行消失，放进热路径会
-    // 丢掉空闲池、让下一次编解码重新分配几百 KB 数组，反而抵消复用收益。
     ChunkScratch.clearThreadLocals();
-    // 邻近显形侧的线程本地复用实例（位图判定器 / 区块键探针 / 候选点缓冲 / netty 解析缓冲）同理：
-    // 条目随线程存活并钉住旧类加载器，停用 / 热重载时必须显式清掉当前线程这一份。
-    // 其它线程（netty 事件循环 / Folia 区域线程）的条目无法从这里枚举，会在其下次访问
-    // ThreadLocalMap 时被惰性 expunge——这正是这里只清调用线程的原因。
     try {
       ProximityRevealer.clearThreadLocals();
-      // 遮挡补丁缓冲：静态有界并发池（非 ThreadLocal），clear() 即全部释放
-      OcclusionPatchListener.releasePooledBuffers();
     } catch (Throwable throwable) {
       logger.log(Level.WARNING, "清理邻近显形线程本地缓存失败（忽略）", throwable);
     }
