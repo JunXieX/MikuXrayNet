@@ -2,6 +2,14 @@ package net.mikumc.mikuxraynet;
 
 import com.comphenix.protocol.ProtocolManager;
 import java.io.File;
+import java.io.IOException;
+import java.nio.file.FileVisitResult;
+import java.nio.file.Files;
+import java.nio.file.LinkOption;
+import java.nio.file.Path;
+import java.nio.file.SimpleFileVisitor;
+import java.nio.file.StandardOpenOption;
+import java.nio.file.attribute.BasicFileAttributes;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.logging.Level;
 import java.util.logging.Logger;
@@ -549,58 +557,52 @@ public final class AntiXrayRuntime {
     }
   }
 
-  /**
-   * 插件版本变化时清空磁盘缓存目录（只留版本标记文件）。
-   *
-   * <p><b>为什么按插件版本而不是只靠格式版本</b>：负载布局、缓存指纹口径、显形语义都可能随版本变化，
-   * 而这些变化不一定体现在容器格式版本号上。跨版本复用旧条目最坏会读到「按旧语义生成」的区块字节。
-   * 代价只是升级后第一次启动缓存为空（命中率随后恢复），远小于正确性风险。
-   *
-   * <p>同版本重启不清空；读不到版本号时跳过；目录被另一个实例占用导致删不掉时只告警、继续使用现有缓存
-   * （不写标记，下次启动再试）。
-   */
-  static void clearCacheOnVersionChange(java.nio.file.Path cacheDirectory, String version,
-      Logger logger) {
+  /** 只迁移插件自己的缓存树。迁移失败由启动入口停用磁盘缓存，不再读取未迁移的数据。 */
+  static void clearCacheOnVersionChange(Path cacheDirectory, String version, Logger logger) throws IOException {
     if (cacheDirectory == null || version == null || version.isBlank()) {
       return;
     }
-    try {
-      java.nio.file.Files.createDirectories(cacheDirectory);
-      java.nio.file.Path marker = cacheDirectory.resolve("plugin-version.txt");
-      String previous = java.nio.file.Files.isRegularFile(marker)
-          ? java.nio.file.Files.readString(marker).trim() : "";
+    Files.createDirectories(cacheDirectory);
+    if (!Files.isDirectory(cacheDirectory, LinkOption.NOFOLLOW_LINKS)) {
+      throw new IOException("磁盘缓存根目录必须是实际目录：" + cacheDirectory);
+    }
+    Path marker = cacheDirectory.resolve("plugin-version.txt");
+    String previous = "";
+    if (Files.exists(marker, LinkOption.NOFOLLOW_LINKS)) {
+      if (!Files.isRegularFile(marker, LinkOption.NOFOLLOW_LINKS)) {
+        throw new IOException("磁盘缓存版本标记不是普通文件：" + marker);
+      }
+      previous = Files.readString(marker).trim();
       if (version.equals(previous)) {
         return;
       }
-      deleteChildren(cacheDirectory, marker);
-      java.nio.file.Files.writeString(marker, version);
-      logger.info("插件版本" + (previous.isEmpty() ? "（首次记录）" : " " + previous + " → " + version)
-          + "：旧磁盘缓存已清空（避免跨版本缓存内容不一致）");
-    } catch (Throwable throwable) {
-      logger.log(Level.WARNING, "按插件版本清理磁盘缓存失败（继续使用现有缓存）", throwable);
     }
-  }
-
-  private static void deleteChildren(java.nio.file.Path directory, java.nio.file.Path keep)
-      throws java.io.IOException {
-    try (java.util.stream.Stream<java.nio.file.Path> children = java.nio.file.Files.list(directory)) {
-      for (java.nio.file.Path child : children.toList()) {
-        if (!child.equals(keep)) {
-          deleteRecursively(child);
+    // 默认不跟随符号链接。根目录和旧标记保留到整棵树处理成功为止。
+    Files.walkFileTree(cacheDirectory, new SimpleFileVisitor<>() {
+      @Override
+      public FileVisitResult visitFile(Path file, BasicFileAttributes attributes) throws IOException {
+        if (!file.equals(marker)) {
+          Files.delete(file);
         }
+        return FileVisitResult.CONTINUE;
       }
-    }
-  }
 
-  private static void deleteRecursively(java.nio.file.Path path) throws java.io.IOException {
-    if (java.nio.file.Files.isDirectory(path)) {
-      try (java.util.stream.Stream<java.nio.file.Path> children = java.nio.file.Files.list(path)) {
-        for (java.nio.file.Path child : children.toList()) {
-          deleteRecursively(child);
+      @Override
+      public FileVisitResult postVisitDirectory(Path dir, IOException failure) throws IOException {
+        if (failure != null) {
+          throw failure;
         }
+        if (!dir.equals(cacheDirectory)) {
+          Files.delete(dir);
+        }
+        return FileVisitResult.CONTINUE;
       }
-    }
-    java.nio.file.Files.deleteIfExists(path);
+    });
+    // 不原地截断可能还有其他硬链接的旧标记；若新建失败，下次启动重新迁移。
+    Files.deleteIfExists(marker);
+    Files.writeString(marker, version, StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE);
+    logger.info("插件版本" + (previous.isEmpty() ? "（首次记录）" : " " + previous + " → " + version)
+        + "：旧磁盘缓存已清空（避免跨版本缓存内容不一致）");
   }
 
   /**

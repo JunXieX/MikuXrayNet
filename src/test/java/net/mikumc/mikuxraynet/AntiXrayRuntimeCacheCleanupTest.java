@@ -1,6 +1,7 @@
 package net.mikumc.mikuxraynet;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.IOException;
@@ -51,6 +52,42 @@ class AntiXrayRuntimeCacheCleanupTest {
     assertTrue(Files.notExists(dir.resolve("r.0.0.mxrc")), "版本变化必须清掉旧缓存");
     assertEquals("1.30.1", Files.readString(dir.resolve("plugin-version.txt")).trim(),
         "标记必须更新为新版本");
+  }
+
+  @Test
+  void upgradeRemovesLinkButLeavesUnmanagedFixtureIntact(@TempDir Path sandbox) throws IOException {
+    Path cache = Files.createDirectory(sandbox.resolve("cache"));
+    Path unmanaged = Files.createDirectory(sandbox.resolve("unmanaged"));
+    Path retained = Files.writeString(unmanaged.resolve("retained.txt"), "keep");
+    Path link = Files.createSymbolicLink(cache.resolve("linked-entry"), unmanaged);
+    Files.writeString(cache.resolve("plugin-version.txt"), "1.35.4");
+
+    AntiXrayRuntime.clearCacheOnVersionChange(cache, "1.36.0", LOGGER);
+
+    assertEquals("keep", Files.readString(retained));
+    assertTrue(Files.notExists(link, java.nio.file.LinkOption.NOFOLLOW_LINKS));
+    assertEquals("1.36.0", Files.readString(cache.resolve("plugin-version.txt")));
+  }
+
+  @Test
+  void invalidMarkerLeavesExistingCacheUntouched(@TempDir Path cache) throws IOException {
+    Path retained = Files.writeString(cache.resolve("cached.bin"), "keep");
+    Files.createDirectory(cache.resolve("plugin-version.txt"));
+
+    assertThrows(IOException.class, () -> AntiXrayRuntime.clearCacheOnVersionChange(cache, "1.36.0", LOGGER));
+    assertEquals("keep", Files.readString(retained));
+  }
+
+  @Test
+  void upgradingOneCacheDoesNotChangeAnotherMarkersVersion(@TempDir Path sandbox) throws IOException {
+    Path cache = Files.createDirectory(sandbox.resolve("cache"));
+    Path original = Files.writeString(sandbox.resolve("original-version.txt"), "1.35.4");
+    Path marker = Files.createLink(cache.resolve("plugin-version.txt"), original);
+
+    AntiXrayRuntime.clearCacheOnVersionChange(cache, "1.36.0", LOGGER);
+
+    assertEquals("1.35.4", Files.readString(original));
+    assertEquals("1.36.0", Files.readString(marker));
   }
 
   @Test
