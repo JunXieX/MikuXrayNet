@@ -85,6 +85,26 @@ class RewriteCacheByteBudgetTest {
   }
 
   @Test
+  void growingAnExistingChunkEvictsColdDataBeforePutReturns() {
+    var cache = new RewriteCache<byte[]>(64, 100L, 60 * SECOND_NANOS, () -> clock[0], v -> v.length);
+    cache.put("world", 0, 0, 1, new byte[35]);
+    cache.put("world", 1, 0, 1, new byte[30]);
+    byte[] expanded = new byte[80];
+    cache.put("world", 1, 0, 1, expanded);
+
+    assertEquals(80L, cache.bytes(), "覆盖后没有任何新键写入，也必须立即满足总字节预算");
+    assertEquals(1, cache.rawSize());
+    assertNull(cache.get("world", 0, 0, 1));
+    assertSame(expanded, cache.get("world", 1, 0, 1));
+    byte[] smaller = new byte[20];
+    cache.put("world", 1, 0, 1, smaller);
+    cache.put("world", 2, 0, 1, new byte[80]);
+    assertEquals(100L, cache.bytes(), "缩小后的余量可供新条目使用，恰好等于上限不淘汰");
+    assertSame(smaller, cache.get("world", 1, 0, 1));
+    assertEquals(2, cache.rawSize());
+  }
+
+  @Test
   void byteBudgetAloneTriggersEvictionAndFreesBytes() {
     // 条目上限放大，只让字节预算触发淘汰：3 条各 4 字节 = 12 > 10
     RewriteCache<String> cache = cache(100, 10L, 60 * SECOND_NANOS);
