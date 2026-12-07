@@ -109,6 +109,61 @@ class DiskCacheStoreTest {
   }
 
   @Test
+  void unlimitedFileSizeDoesNotRetainAByteBudgetPerWrittenRegion(@TempDir Path dir) throws Exception {
+    var unlimited = new AntiXrayConfig.DiskCache(true, 0, 0, 600, 2, 600,
+        3600, 4, 256, false, AntiXrayConfig.DEFAULT_ZSTD_DOWNLOAD_URL, 10, "");
+    byte[] latest = payload(256);
+    try (DiskCacheStore cache = store(dir, unlimited)) {
+      for (int x : new int[] {0, 32, 64, 96}) {
+        cache.put(WORLD, x, 0, 1, payload(64));
+        cache.put(WORLD, x, 0, 1, latest);
+        assertArrayEquals(latest, cache.get(WORLD, x, 0, 1));
+      }
+      assertEquals(4, cache.openRegionFiles());
+      Field opened = DiskCacheStore.class.getDeclaredField("open");
+      opened.setAccessible(true);
+      long retained = 0;
+      for (Object handle : ((java.util.Map<?, ?>) opened.get(cache)).values()) {
+        Field budget = handle.getClass().getDeclaredField("pendingBucketBytes");
+        budget.setAccessible(true);
+        long[] slots = (long[]) budget.get(handle);
+        if (slots != null) {
+          retained += (long) slots.length * Long.BYTES;
+        }
+      }
+      assertEquals(0L, retained, "未启用单文件限额时不应保留槽位预算数组");
+    }
+    try (DiskCacheStore reopened = store(dir, unlimited)) {
+      for (int x : new int[] {0, 32, 64, 96}) {
+        assertArrayEquals(latest, reopened.get(WORLD, x, 0, 1));
+      }
+    }
+  }
+
+  @Test
+  void cappedFileChargesOnlyTheLatestPendingWriteToEachSlot(@TempDir Path dir) {
+    var capped = new AntiXrayConfig.DiskCache(true, 0, 1, 600, 8, 600,
+        3600, 4, 256, false, AntiXrayConfig.DEFAULT_ZSTD_DOWNLOAD_URL, 10, "");
+    byte[] large = randomPayload(640 * 1024, 11L);
+    byte[] small = randomPayload(128 * 1024, 22L);
+    try (DiskCacheStore cache = store(dir, capped)) {
+      cache.put(WORLD, 0, 0, 1, randomPayload(448 * 1024, 33L));
+      cache.put(WORLD, 0, 0, 1, large);
+      assertArrayEquals(large, cache.get(WORLD, 0, 0, 1));
+      cache.put(WORLD, 1, 0, 1, large);
+      assertNull(cache.get(WORLD, 1, 0, 1));
+      cache.put(WORLD, 0, 0, 1, small);
+      cache.put(WORLD, 1, 0, 1, large);
+      assertArrayEquals(large, cache.get(WORLD, 1, 0, 1));
+      assertEquals(1L, cache.stats().rejectedBySize.sum());
+    }
+    try (DiskCacheStore reopened = store(dir, capped)) {
+      assertArrayEquals(small, reopened.get(WORLD, 0, 0, 1));
+      assertArrayEquals(large, reopened.get(WORLD, 1, 0, 1));
+    }
+  }
+
+  @Test
   void putThenGetReturnsIdenticalPayload(@TempDir Path dir) {
     try (DiskCacheStore store = store(dir, config(1024, 600, 600))) {
       byte[] data = payload(2_048);
