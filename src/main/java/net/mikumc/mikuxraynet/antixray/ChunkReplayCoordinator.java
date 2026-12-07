@@ -125,7 +125,6 @@ final class ChunkReplayCoordinator<P, W, B> {
   private final Set<ChunkChangeJournal.Receiver> scheduled = ConcurrentHashMap.newKeySet();
   private final ConcurrentHashMap<UUID, Set<ChunkChangeJournal.Column>> refreshColumns = new ConcurrentHashMap<>();
   private final Set<RetryKey> refreshFollowUp = ConcurrentHashMap.newKeySet();
-  private final ConcurrentHashMap<RetryKey, Integer> evictionFailures = new ConcurrentHashMap<>();
 
   private record RetryKey(UUID playerId, ChunkChangeJournal.Column column) {
   }
@@ -415,16 +414,14 @@ final class ChunkReplayCoordinator<P, W, B> {
         }
       }
     }
-    if (followUp && refreshFollowUp.remove(key)) {
-      evictedInternal(key.playerId(), key.column());
-    } else {
-      refreshFollowUp.remove(key);
+    boolean lateWrite = refreshFollowUp.remove(key);
+    if (followUp && lateWrite) {
+      evicted(key.playerId(), key.column());
     }
   }
 
   private void retire(UUID playerId) {
     refreshColumns.remove(playerId);
-    evictionFailures.keySet().removeIf(key -> key.playerId().equals(playerId));
     refreshFollowUp.removeIf(key -> key.playerId().equals(playerId));
     bridge.retire(playerId);
   }
@@ -554,80 +551,81 @@ final class ChunkReplayCoordinator<P, W, B> {
    * 因而即便同列已有新快照，也不会把旧 BlockData 盖回去。区域拒收由全局 scheduler 延迟重试。
    */
   void evicted(UUID playerId, ChunkChangeJournal.Column column) {
-    evictionFailures.remove(new RetryKey(playerId, column));
-    evictedInternal(playerId, column);
-  }
-
-  private void evictedInternal(UUID playerId, ChunkChangeJournal.Column column) {
-    RetryKey key = new RetryKey(playerId, column);
     if (!valid(playerId, column)) {
-      evictionFailures.remove(key);
       return;
     }
+    RetryKey key = new RetryKey(playerId, column);
     Acquire acquired = acquireRefresh(key);
     if (acquired == Acquire.DUPLICATE) {
       refreshFollowUp.add(key);
-      return;
-    }
-    if (acquired == Acquire.FULL) {
-      evictionFailures.remove(key);
+    } else if (acquired == Acquire.FULL) {
       bridge.coverageGap(column, "evicted-column-capacity");
+    } else {
+      refreshEvicted(key, 0);
+    }
+  }
+
+  private void refreshEvicted(RetryKey key, int failures) {
+    UUID playerId = key.playerId();
+    ChunkChangeJournal.Column column = key.column();
+    W world = bridge.world(playerId, column);
+    if (world == null || !valid(playerId, column)) {
+      releaseRefresh(key, false);
       return;
     }
-    W world = bridge.world(playerId, column);
     try {
       regionWithTimeout(world, column, () -> {
         if (!valid(playerId, column) || !bridge.chunkLoaded(world, column)) {
-          evictionFailures.remove(key);
           releaseRefresh(key, false);
           return;
         }
         ChunkChangeJournal.Ticket current = changeJournal.prepareWholeColumnRefresh(playerId, column);
         try {
           if (bridge.refresh(world, column)) {
-            evictionFailures.remove(key);
-            releaseRefresh(key, true);
             changeJournal.completeEvictedRefresh(current);
-          } else {
-            changeJournal.cancelWholeColumnRefresh(current);
-            bridge.failed(column, "evicted-empty", null);
-            retryEvicted(playerId, column);
+            releaseRefresh(key, true);
+            return;
           }
+          bridge.failed(column, "evicted-empty", null);
         } catch (RuntimeException ex) {
-          changeJournal.cancelWholeColumnRefresh(current);
           bridge.failed(column, "evicted-refresh", ex);
-          retryEvicted(playerId, column);
         }
+        changeJournal.cancelWholeColumnRefresh(current);
+        retryEvicted(key, failures + 1);
       }, () -> {
         bridge.failed(column, "evicted-timeout", null);
-        retryEvicted(playerId, column);
+        retryEvicted(key, failures + 1);
       });
     } catch (RuntimeException ex) {
       bridge.failed(column, "evicted-schedule", ex);
-      retryEvicted(playerId, column);
+      retryEvicted(key, failures + 1);
     }
   }
 
-  private void retryEvicted(UUID playerId, ChunkChangeJournal.Column column) {
-    RetryKey key = new RetryKey(playerId, column);
-    releaseRefresh(key, false);
-    if (!valid(playerId, column)) {
-      evictionFailures.remove(key);
+  private void retryEvicted(RetryKey key, int failures) {
+    if (!valid(key.playerId(), key.column())) {
+      releaseRefresh(key, false);
       return;
     }
-    int failures = evictionFailures.merge(key, 1, Integer::sum);
     if (failures > MAX_REGION_ATTEMPTS) {
-      evictionFailures.remove(key);
-      bridge.coverageGap(column, "evicted-exhausted");
+      releaseRefresh(key, false);
+      bridge.coverageGap(key.column(), "evicted-exhausted");
       return;
     }
     try {
-      if (!bridge.scheduleGlobal(() -> evictedInternal(playerId, column), backoff(failures))) {
-        retryEvicted(playerId, column);
+      // 等待期间仍占用本列名额。重试读取最新世界状态，已经覆盖等待中到达的旧包。
+      if (bridge.scheduleGlobal(() -> {
+        refreshFollowUp.remove(key);
+        refreshEvicted(key, failures);
+      }, backoff(failures))) {
+        return;
       }
     } catch (RuntimeException ex) {
-      bridge.failed(column, "evicted-retry", ex);
-      retryEvicted(playerId, column);
+      bridge.failed(key.column(), "evicted-retry", ex);
+    }
+    releaseRefresh(key, false);
+    if (valid(key.playerId(), key.column())) {
+      bridge.coverageGap(key.column(), "evicted-retry-schedule");
     }
   }
 }

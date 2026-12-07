@@ -516,6 +516,39 @@ class ChunkReplayCoordinatorTest {
   }
 
   @Test
+  void rejectedBackoffReleasesTheColumnAndReportsOneGap() {
+    Fixture fixture = new Fixture(1024);
+    var column = new ChunkChangeJournal.Column("world", 3, 4, 1L);
+    fixture.refreshResult = false;
+    fixture.coordinator.evicted(PLAYER, column);
+    fixture.failNextGlobal = true; // 区域超时任务已登记；被拒的是这次失败后的延时重试。
+    fixture.runAll();
+    assertEquals(1, fixture.refreshes.size());
+    assertEquals(1, fixture.gaps.size());
+
+    fixture.refreshResult = true;
+    fixture.coordinator.evicted(PLAYER, column);
+    fixture.runAll();
+    assertEquals(2, fixture.refreshes.size(), "调度拒收后，同列的新请求仍可执行");
+    assertEquals(1, fixture.gaps.size());
+  }
+
+  @Test
+  void rejoinDuringBackoffDiscardsOnlyTheOldGeneration() {
+    Fixture fixture = new Fixture(1024);
+    var old = new ChunkChangeJournal.Column("world", 3, 4, 1L);
+    fixture.refreshResult = false;
+    fixture.coordinator.evicted(PLAYER, old);
+    fixture.runRegion();
+    fixture.sessionId = 2L;
+    fixture.refreshResult = true;
+    fixture.coordinator.evicted(PLAYER, new ChunkChangeJournal.Column("world", 3, 4, 2L));
+    fixture.runAll();
+    assertEquals(2, fixture.refreshes.size(), "旧定时器不向新会话广播；新会话自己的刷新照常发送");
+    assertTrue(fixture.gaps.isEmpty());
+  }
+
+  @Test
   void latePacketDuringInflightRefreshGetsExactlyOneFollowUp() {
     Fixture fixture = new Fixture(1024);
     var column = new ChunkChangeJournal.Column("world", 0, 0, 1L);
@@ -550,6 +583,7 @@ class ChunkReplayCoordinatorTest {
     private boolean online = true;
     private boolean chunkSent = true;
     private boolean failNextPlayer;
+    private boolean failNextGlobal;
     private boolean dropNextRegion;
     private boolean refreshResult = true;
     private boolean chunkLoaded = true;
@@ -682,6 +716,10 @@ class ChunkReplayCoordinatorTest {
 
     @Override
     public boolean scheduleGlobal(Runnable task, long delayTicks) {
+      if (failNextGlobal) {
+        failNextGlobal = false;
+        return false;
+      }
       globals.addLast(new Task(Kind.GLOBAL, task, null));
       return true;
     }
