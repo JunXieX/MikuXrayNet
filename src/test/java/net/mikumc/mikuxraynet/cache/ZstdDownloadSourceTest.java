@@ -27,6 +27,15 @@ class ZstdDownloadSourceTest {
   }
 
   @Test
+  void repositoriesHaveAnAbsoluteDirectoryAndAnUnambiguousTransport() {
+    assertFalse(ZstdSupport.isSecureDownloadSource("file:relative-mirror"));
+    assertFalse(ZstdSupport.isSecureDownloadSource("file://remote.example.invalid/repository"));
+    assertFalse(ZstdSupport.isSecureDownloadSource("https:///missing-host"));
+    assertFalse(ZstdSupport.isSecureDownloadSource("[::1]"));
+    assertTrue(ZstdSupport.isSecureDownloadSource("http://[::1]:8080/repository"));
+  }
+
+  @Test
   void loopbackAndFileAreAllowedForSelfHostedTesting() {
     assertTrue(ZstdSupport.isSecureDownloadSource("http://127.0.0.1:8080/repo"));
     assertTrue(ZstdSupport.isSecureDownloadSource("http://localhost:8080/repo"));

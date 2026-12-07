@@ -529,6 +529,38 @@ class ZstdSupportTest {
         "必须使用独立类加载器（服务端没有该前置时不能依赖父层）");
   }
 
+  @Test
+  void localMavenMirrorLoadsTheVerifiedCodec(@TempDir Path root) throws Throwable {
+    Path mirror = root.resolve("offline mirror");
+    String name = "zstd-jni-" + ZstdSupport.VERSION + ".jar";
+    Path artifact = mirror.resolve("com/github/luben/zstd-jni").resolve(ZstdSupport.VERSION).resolve(name);
+    Files.createDirectories(artifact.getParent());
+    Path installed = Path.of(com.github.luben.zstd.Zstd.class.getProtectionDomain()
+        .getCodeSource().getLocation().toURI());
+    Files.copy(installed, artifact);
+    String digest = ZstdSupport.sha256Hex(artifact);
+    String source = mirror.toUri().toASCIIString();
+    Path library = root.resolve("lib");
+
+    ZstdSupport.Codec codec = ZstdSupport.downloadCodec(library, source, digest, 15);
+    assertNotNull(codec, () -> "本地 Maven 镜像未加载：" + lastDownloadError());
+    try (var loader = (java.net.URLClassLoader) codec.loader()) {
+      assertEquals(ZstdSupport.Source.DOWNLOADED, ZstdSupport.source());
+      assertEquals(digest, ZstdSupport.sha256Hex(library.resolve(name)));
+      byte[] data = payload(2048);
+      assertArrayEquals(data, ZstdSupport.decompress(ZstdSupport.compress(data, 3), data.length));
+    } finally {
+      ZstdSupport.resetForTest();
+    }
+
+    Path rejected = root.resolve("mismatched-lib");
+    assertNull(ZstdSupport.downloadCodec(rejected, source, "0".repeat(64), 15));
+    assertEquals(digest, ZstdSupport.lastDownloadedSha256(), "文件已读到，但摘要不符");
+    try (var entries = Files.list(rejected)) {
+      assertTrue(entries.findAny().isEmpty(), "摘要不符时不留成品或临时文件");
+    }
+  }
+
   // ------------------------------------------------------------------ ④ 下载完整性校验（期望 SHA-256）
 
   /**
