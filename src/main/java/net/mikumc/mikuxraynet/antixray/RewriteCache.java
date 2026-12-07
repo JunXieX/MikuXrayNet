@@ -227,8 +227,8 @@ public final class RewriteCache<V> {
 
   /** 主存储：读取完全无锁。 */
   private final ConcurrentHashMap<Key, CacheEntry<V>> entries = new ConcurrentHashMap<>();
-  /** CLOCK 队列由 clockLock 保护；命中读取只标记 referenced。 */
-  private final ArrayDeque<CacheEntry<V>> clockQueue = new ArrayDeque<>();
+  /** 环只持有键；读取移除过期条目后，即使没有后续写入，环也不保留区块负载。 */
+  private final ArrayDeque<Key> clockQueue = new ArrayDeque<>();
   /** 队列、容量淘汰和已驻留条目的权重变化共用这把锁。 */
   private final Object clockLock = new Object();
 
@@ -347,7 +347,7 @@ public final class RewriteCache<V> {
       if (sizeBytes != 0L) {
         bytes.addAndGet(sizeBytes);
       }
-      clockQueue.addLast(entry);
+      clockQueue.addLast(key);
       evictOverflow();
       // 顶满淘汰只在超容量时触发，冷条目的过期回收必须另有着落：每次新建条目顺带巡检少量节点
       amortizedCleanup();
@@ -390,18 +390,19 @@ public final class RewriteCache<V> {
   private void amortizedCleanup() {
     long now = clock.getAsLong();
     for (int inspected = 0; inspected < CLEANUP_NODES_PER_PUT; inspected++) {
-      CacheEntry<V> candidate = clockQueue.pollFirst();
-      if (candidate == null) {
+      Key key = clockQueue.pollFirst();
+      if (key == null) {
         return;
       }
-      if (entries.get(candidate.key) != candidate) {
-        continue; // 死节点：键已被移除，环里只剩陈旧引用，直接丢弃
+      CacheEntry<V> candidate = entries.get(key);
+      if (candidate == null || candidate.key != key) {
+        continue; // 键已移除或以相同坐标重建；旧节点不代表新条目。
       }
       if (now - candidate.lastAccessNanos > expireAfterAccessNanos) {
         removeEntry(candidate.key, candidate); // 过期冷条目：主动回收，不再无限期驻留
         continue;
       }
-      clockQueue.addLast(candidate); // 仍有效：原样轮转回队尾（保留 referenced 位）
+      clockQueue.addLast(key); // 仍有效：原样轮转回队尾（保留 referenced 位）
     }
   }
 
@@ -415,8 +416,8 @@ public final class RewriteCache<V> {
   private void evictOverflow() {
     long now = clock.getAsLong();
     while (entries.size() > maximumSize || bytes.get() > maximumBytes) {
-      CacheEntry<V> candidate = clockQueue.pollFirst();
-      if (candidate == null) {
+      Key key = clockQueue.pollFirst();
+      if (key == null) {
         // 已知窗口（非「理论上不会发生」）：并发 put 可能在「已 entries.putIfAbsent、尚未入队」之间
         // 被本方法看到——此时 entries.size() 已超标但队列暂时为空。此刻直接放弃本轮淘汰是安全的：
         // 那个 put 紧接着就会入队并自己再调一次 evictOverflow；超额量上界 = 同时在途的 put 数
@@ -424,7 +425,8 @@ public final class RewriteCache<V> {
         // 串行化，代价远大于收益。
         return;
       }
-      if (entries.get(candidate.key) != candidate) {
+      CacheEntry<V> candidate = entries.get(key);
+      if (candidate == null || candidate.key != key) {
         continue; // 陈旧节点（该键已被失效或过期移除）
       }
       if (now - candidate.lastAccessNanos > expireAfterAccessNanos) {
@@ -434,7 +436,7 @@ public final class RewriteCache<V> {
       }
       if (candidate.referenced) {
         candidate.referenced = false;
-        clockQueue.addLast(candidate);
+        clockQueue.addLast(key);
         continue;
       }
       removeEntry(candidate.key, candidate);
@@ -460,7 +462,7 @@ public final class RewriteCache<V> {
   public void invalidateWorld(String worldName) {
     synchronized (clockLock) {
       entries.keySet().removeIf(key -> key.worldName().equals(worldName));
-      clockQueue.removeIf(entry -> entry.key.worldName().equals(worldName));
+      clockQueue.removeIf(key -> key.worldName().equals(worldName));
       // 移除路径无法逐条扣账（removeIf 不回报被删条目），这里按剩余条目重算一次；
       // 世界卸载是低频事件，O(n) 重算可忽略，换来的是字节账绝不漂移。
       recomputeBytes();

@@ -174,11 +174,32 @@ class RewriteCacheByteBudgetTest {
     assertEquals(0L, cache.bytes());
     long pinned = 0;
     for (Object node : (Iterable<?>) queueField.get(cache)) {
-      if (entryType.isInstance(node) && valueField.get(node) instanceof byte[] bytes) {
-        pinned += bytes.length;
+      if (entryType.isInstance(node)) {
+        if (valueField.get(node) instanceof byte[] bytes) {
+          pinned += bytes.length;
+        }
+      } else {
+        assertTrue(node instanceof RewriteCache.Key, "环中剩余的节点应只是坐标键");
       }
     }
     assertEquals(0L, pinned, "已从字节账释放的区块数据不应继续被 CLOCK 强引用");
+  }
+
+  @Test
+  void expiredKeyCannotEvictItsReplacementThroughItsOldClockPosition() {
+    var cache = new RewriteCache<byte[]>(8, 100L, 5 * SECOND_NANOS, () -> clock[0], v -> v.length);
+    cache.put("world", 0, 0, 1, new byte[32]);
+    clock[0] = 3 * SECOND_NANOS;
+    cache.put("world", 1, 0, 1, new byte[48]);
+    clock[0] = 6 * SECOND_NANOS;
+    assertNull(cache.get("world", 0, 0, 1));
+    byte[] replacement = new byte[64];
+    cache.put("world", 0, 0, 1, replacement);
+
+    assertSame(replacement, cache.get("world", 0, 0, 1), "先前同键的环位置不得淘汰新实例");
+    assertNull(cache.get("world", 1, 0, 1), "应淘汰仍在环中的较早冷条目");
+    assertEquals(64L, cache.bytes());
+    assertEquals(1, cache.rawSize());
   }
 
   @Test
