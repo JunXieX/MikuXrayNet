@@ -926,6 +926,7 @@ public final class ObfuscationProcessor {
         int layerY = Integer.MIN_VALUE;
         int layerState = -1;
         boolean sectionChanged = false;
+        int initialBits = section.bitsPerBlock();
         // 本 section 的候选表（含联合位宽预算筛选），首次替换时惰性构建（无目标的 section 零开销）
         int[][] sectionTables = null;
         // 候选表占用预算后的剩余调色板空位（use-block-below × 预算联动用；见 buildSectionTables）
@@ -1060,13 +1061,9 @@ public final class ObfuscationProcessor {
           // 失败分两类：自检发现裁剪改动了方块序列 → 整块放弃改写（按原字节放行）；其余失败只放弃
           // 体积优化、保留已完成的替换（宁可包体大，不可漏伪装）。
           if (paletteOptions.widthBudget()) {
-            // 引用计数在改写前按当时的 paletteSize 建立，而 grow 会按 data 首次出现顺序重排间接调色板
-            // 索引（见 ChunkSection#grow）：长度一旦不等，这份计数描述的就是另一套索引，照用会把仍有
-            // 引用的条目当成失效条目裁掉、其格子被重映射到条目 0——成片错方块，且默认
-            // strict-verify=false 时完全静默。长度不等即交给 compactPalette 自行全量扫描：多一次
-            // 4096 格统计，换正确结果。
+            // 扩容会按格子首次出现的顺序重编索引。即使条目数恰好不变，旧计数也不再适用。
             int[] counts = targetCounts[sectionIndex];
-            if (counts != null && counts.length != section.paletteSize()) {
+            if (counts != null && (initialBits != section.bitsPerBlock() || counts.length != section.paletteSize())) {
               counts = null;
             }
             try {
