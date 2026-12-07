@@ -399,7 +399,11 @@ public final class BlockChangeMerger extends PacketAdapter implements Listener {
     }
 
     boolean needsPassTracking(UUID playerId, boolean hasPending) {
-      return hasPending;
+      return hasPending || hasInflight(playerId);
+    }
+
+    boolean hasInflight(UUID playerId) {
+      return logs.containsKey(playerId);
     }
 
     boolean isEmpty() {
@@ -1445,24 +1449,20 @@ public final class BlockChangeMerger extends PacketAdapter implements Listener {
       return;
     }
     // 既没有待发缓冲、也没有在途批次：没有可被旧值覆盖的旧态，不必为一次 fail-open 解析坐标数组。
-    if (pending.get(player.getUniqueId()) == null && lateWrites.isEmpty()) {
+    UUID playerId = player.getUniqueId();
+    if (!lateWrites.needsPassTracking(playerId, pending.containsKey(playerId))) {
       return;
     }
     int[] coordinates = positionsOnly(event.getPacketType(), event.getPacket());
     if (coordinates == null || coordinates.length < 3) {
       return;
     }
-    rememberDeliveredCoords(event, player.getUniqueId(), context, coordinates, coordinates.length / 3);
+    rememberDeliveredCoords(event, playerId, context, coordinates, coordinates.length / 3);
   }
 
-  /**
-   * 直发路径的<b>迟到登记</b>（只有坐标、值需要时现解析）。
-   *
-   * <p>只有确实存在在途批次时才解析整包：绝大多数直发包既没有待发缓冲、也没有在途批次，这里只是一次
-   * {@code isEmpty} 读就返回，不分配、不加锁。解析失败（结构不符）就放弃登记——下一次直发还会再来。
-   */
+  /** 只有这个接收者仍有封存批次才读取方块状态，其他玩家的批次与本包无关。 */
   private void recordLateDelivery(PacketEvent event, UUID playerId, WorldContext context) {
-    if (context == null || lateWrites.isEmpty()) {
+    if (context == null || !lateWrites.hasInflight(playerId)) {
       return;
     }
     List<Update<WrappedBlockData>> updates = readUpdates(event.getPacketType(), event.getPacket());
@@ -1863,14 +1863,14 @@ public final class BlockChangeMerger extends PacketAdapter implements Listener {
       }
       if (coordShorts != null && bypassesMerge(true, coordShorts.length)) {
         recordTracePass(worldName, true, coordShorts, section);
-        // 本包已是成形批量包：无论有无待发缓冲都直接放行。有缓冲时只需记「这些坐标的新态已下发」，
-        // 用 short[] 逐格解包即可——不必为记账把整包解析成 WrappedBlockData[]（每坐标一个反射包装 + 一条 Update）。
-        if (!lateWrites.needsPassTracking(player.getUniqueId(), pending.containsKey(player.getUniqueId()))) {
+        // 未封存窗口只需要坐标；旧批尚在写出时，还需要原包中的最新方块状态。
+        UUID playerId = player.getUniqueId();
+        if (!lateWrites.needsPassTracking(playerId, pending.containsKey(playerId))) {
           stats.blockChangesPassed.increment();
           return;
         }
         if (section != null) {
-          rememberDeliveredCoords(event, player.getUniqueId(), context, section, coordShorts);
+          rememberDeliveredCoords(event, playerId, context, section, coordShorts);
           stats.blockChangesPassed.increment();
           return;
         }
@@ -1929,6 +1929,7 @@ public final class BlockChangeMerger extends PacketAdapter implements Listener {
       return;
     }
     Pending target;
+    boolean buffered = false;
     boolean scheduleOverflowFlush = false;
     // 与 flush() 在同一把锁内判定「缓冲是否已被冲刷」：若已冲刷则重取新缓冲，
     // 否则会把原包加进已废弃的缓冲里，导致该包永远得不到放行（卡包）。
@@ -1941,17 +1942,14 @@ public final class BlockChangeMerger extends PacketAdapter implements Listener {
         }
         WorldContext pinned = target.context;
         if (pinned != null && pinned.session() != context.session()) {
-          // 待发缓冲属于另一个世界代次（切维 / 同名世界重连）。当前原包直接发，绝不覆盖旧窗口的
-          // 世界键再混合两批——那会把两个世界的坐标写进同一个合并包。
-          stats.blockChangesPassed.increment();
-          return;
+          break;
         }
         if (!fitsPendingWindow(target.batch.size(), updates.size(), maxPending)) {
+          // 必须在这个窗口的锁内作废旧值，不能在放锁后误标随后建立的新窗口。
           for (Update<WrappedBlockData> update : updates) {
             target.rememberPass(update.x(), update.y(), update.z());
           }
-          stats.blockChangesPassed.increment();
-          return;
+          break;
         }
         boolean overflow = false;
         // 先确保窗口定时器在位：排不上就<b>不取消</b>原包（它照常流出），绝不因合并链路不可用而丢更新。
@@ -1962,7 +1960,7 @@ public final class BlockChangeMerger extends PacketAdapter implements Listener {
             target.timer = flusher.schedule(() -> flush(scheduled), window, TimeUnit.MILLISECONDS);
           } catch (Throwable rejected) {
             logThrottled(rejected);
-            return;
+            break;
           }
         }
         for (Update<WrappedBlockData> update : updates) {
@@ -1975,6 +1973,7 @@ public final class BlockChangeMerger extends PacketAdapter implements Listener {
         // 入缓冲成功后才取消原包：此后由窗口末的合并包交付；合并失败会逐条补发（见 deliver），绝不丢更新。
         event.setCancelled(true);
         target.cancelledPackets++;
+        buffered = true;
         if (updates.size() >= 2) {
           Update<WrappedBlockData> firstMerged = updates.get(0);
           trace.record(BlockUpdateTrace.Decision.MERGE, worldName, true, updates.size(),
@@ -1994,6 +1993,13 @@ public final class BlockChangeMerger extends PacketAdapter implements Listener {
         }
         break;
       }
+    }
+
+    if (!buffered) {
+      // 原包直发；可能还有同一接收者、同一代世界的旧批已封存，等候写出。
+      lateWrites.record(player.getUniqueId(), context, updates);
+      stats.blockChangesPassed.increment();
+      return;
     }
 
     // 条目超限：立即冲刷，避免缓冲无界增长。
