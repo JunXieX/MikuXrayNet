@@ -438,7 +438,8 @@ disk-cache:
   zstd:
     auto-download: true
 
-    # 下载源（Maven 仓库根地址，末尾不要带 /）。默认 Maven Central。
+    # Maven 仓库根地址，默认 Maven Central。本机离线镜像可填绝对 file: 目录，例如 file:///srv/maven/。
+    # 镜像须使用 Maven 目录结构；本地文件同样校验配置的 SHA-256，并受大小上限约束。
     # 国内服务器建议改用阿里云镜像：
     #   download-url: https://maven.aliyun.com/repository/public
     # 也可换成 Paper 官方镜像：

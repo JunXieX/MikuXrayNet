@@ -12,7 +12,6 @@ import java.nio.file.DirectoryStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
-import java.nio.file.StandardOpenOption;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
@@ -148,7 +147,7 @@ public final class ZstdSupport {
   /** 「lib 目录里已存在的 jar 与配置的 SHA-256 不符」的 WARN 只打一次（与下载路径的提示分开计）。 */
   private static final AtomicBoolean LOCAL_HASH_MISMATCH_WARNING = new AtomicBoolean();
 
-  /** 拒绝非 https 下载源时的一次性提示（见 {@link #isSecureDownloadSource}）。 */
+  /** 配置的镜像根地址无效时只提示一次。 */
   private static final AtomicBoolean INSECURE_SOURCE_WARNING = new AtomicBoolean();
   /** 「自动下载失败」的 WARN 只打一次（同上）。 */
   private static final AtomicBoolean DOWNLOAD_FAILURE_WARNING = new AtomicBoolean();
@@ -186,22 +185,32 @@ public final class ZstdSupport {
     return jarFileName(artifact, version, "");
   }
 
-  /**
-   * 下载源是否可接受：只认 https（本机回环与 file 用于离线自测/自建镜像）。
-   *
-   * <p>空值可接受——表示回落到 {@link #DEFAULT_DOWNLOAD_URL}（https://repo1.maven.org）。
-   */
-  static boolean isSecureDownloadSource(String baseUrl) {
-    if (baseUrl == null || baseUrl.isBlank()) {
-      return true;
+  /** 入口只接受目录 URI；保留原始转义，以便本地镜像目录名含空格时仍可解析。 */
+  static URI repositoryRoot(String baseUrl) {
+    String value = baseUrl == null || baseUrl.isBlank() ? DEFAULT_DOWNLOAD_URL : baseUrl.strip();
+    try {
+      URI uri = URI.create(value);
+      if (uri.isOpaque() || uri.getScheme() == null || uri.getRawUserInfo() != null
+          || uri.getRawQuery() != null || uri.getRawFragment() != null) {
+        return null;
+      }
+      String host = uri.getHost();
+      String path = uri.getPath();
+      boolean supported = switch (uri.getScheme().toLowerCase(Locale.ROOT)) {
+        case "https" -> host != null;
+        case "http" -> "localhost".equalsIgnoreCase(host) || "127.0.0.1".equals(host)
+            || "[::1]".equals(host);
+        case "file" -> uri.getRawAuthority() == null && path != null && path.startsWith("/")
+            && !path.startsWith("//") && path.indexOf('\\') < 0;
+        default -> false;
+      };
+      if (!supported) {
+        return null;
+      }
+      return value.endsWith("/") ? uri : URI.create(value + "/");
+    } catch (IllegalArgumentException malformed) {
+      return null;
     }
-    String trimmed = baseUrl.trim().toLowerCase(java.util.Locale.ROOT);
-    return trimmed.startsWith("https://")
-        || trimmed.startsWith("http://127.0.0.1")
-        || trimmed.startsWith("http://localhost")
-        || trimmed.startsWith("[::1]")
-        || trimmed.startsWith("http://[::1]")
-        || trimmed.startsWith("file:");
   }
 
   /**
@@ -230,8 +239,11 @@ public final class ZstdSupport {
     while (base.endsWith("/")) {
       base = base.substring(0, base.length() - 1);
     }
-    return base + "/" + artifactPath(group, artifact, version) + "/"
-        + jarFileName(artifact, version, classifier);
+    return base + "/" + relativeJarPath(group, artifact, version, classifier);
+  }
+
+  private static String relativeJarPath(String group, String artifact, String version, String classifier) {
+    return artifactPath(group, artifact, version) + "/" + jarFileName(artifact, version, classifier);
   }
 
   /**
@@ -519,12 +531,10 @@ public final class ZstdSupport {
 
     // ③ 自动下载（默认开启）
     if (autoDownload) {
-      if (!isSecureDownloadSource(downloadUrl)) {
-        // 明文 http 的 jar 会在本进程里执行静态块（Class.forName(..., true, loader)），
-        // 中间人换包即等价于任意代码执行：非 https 的下载源一律拒绝，回退内置压缩（fail-open）。
+      URI repository = repositoryRoot(downloadUrl);
+      if (repository == null) {
         warnOnce(INSECURE_SOURCE_WARNING, logger, detectionLine()
-            + "；disk-cache.zstd-download-url 不是 https（" + downloadUrl + "），已拒绝自动下载"
-            + "（明文下载源可被替换成任意 jar 并在本进程执行）；请改用 https 或手动把 jar 放进 lib 目录");
+            + "；disk-cache.zstd.download-url 需要 HTTPS 仓库、本机回环 HTTP 仓库或本地绝对 file: 目录；已回退内置压缩");
         return;
       }
       boolean verify = expectedSha256 != null && !expectedSha256.isBlank();
@@ -536,7 +546,7 @@ public final class ZstdSupport {
             + "本次下载仅校验「可加载性」，未做完整性校验；下载成功后会以 INFO 打印该文件的实际 SHA-256，"
             + "复制后填回 disk-cache.zstd-sha256 即可启用校验");
       }
-      Codec downloaded = downloadCodec(libraryDir, downloadUrl, expectedSha256, timeoutSeconds);
+      Codec downloaded = downloadCodec(libraryDir, repository, expectedSha256, timeoutSeconds);
       if (downloaded != null) {
         logger.fine(detectionLine() + "；来源=" + source.label() + "（"
             + artifactDetail(downloadedClassifier, downloadedBytes) + "）");
@@ -690,27 +700,8 @@ public final class ZstdSupport {
 
   // ------------------------------------------------------------------ 下载
 
-  /**
-   * 按配置下载 zstd-jni 到 {@code libraryDir} 并加载。
-   *
-   * <p>先试**平台专用包**（约 0.4 MB），失败再试**全平台包**（约 6.2 MB）；两次尝试共享同一个
-   * 总等待预算 = {@code min(timeoutSeconds, 30 秒)}，因此最坏等待时间不会超过该值——即便配置把
-   * {@code disk-cache.zstd.timeout-seconds} 写到 120 秒，开服也不会被下载拖过 30 秒。
-   *
-   * <p>每次尝试都校验两级：① 落盘文件必须非空；② 必须能被加载并完成一次压缩往返（否则删除该文件，
-   * 避免下次启动误用坏文件）。任一失败返回 {@code null}，**不抛异常**。
-   */
-  static Codec downloadCodec(Path libraryDir, String baseUrl, int timeoutSeconds) {
-    return downloadCodec(libraryDir, baseUrl, null, timeoutSeconds);
-  }
-
-  /**
-   * 同 {@link #downloadCodec(Path, String, int)}，但可传入期望 SHA-256 摘要，下载落盘后先校验再加载。
-   *
-   * @param expectedSha256 期望的 SHA-256（十六进制，大小写不敏感）；{@code null}/空白表示不校验
-   */
-  static Codec downloadCodec(Path libraryDir, String baseUrl, String expectedSha256,
-      int timeoutSeconds) {
+  /** 平台包优先；缺失时尝试全平台包。两次读取共享一个总等待预算。 */
+  static Codec downloadCodec(Path libraryDir, URI repository, String expectedSha256, int timeoutSeconds) {
     if (libraryDir == null) {
       return null;
     }
@@ -733,7 +724,7 @@ public final class ZstdSupport {
         }
         return null;
       }
-      Codec found = downloadOnce(libraryDir, baseUrl, attempt, expectedSha256, remainingMillis);
+      Codec found = downloadOnce(libraryDir, repository, attempt, expectedSha256, remainingMillis);
       if (found != null) {
         install(found, Source.DOWNLOADED);
         return found;
@@ -766,15 +757,15 @@ public final class ZstdSupport {
    * 完整性校验只在提供了 {@code expectedSha256} 时执行：不匹配即视为被篡改/损坏，删除临时文件并返回
    * {@code null}（原子替换之前就拒绝，绝不把未通过校验的 jar 落到 lib 目录）。
    */
-  private static Codec downloadOnce(Path libraryDir, String baseUrl, String classifier,
+  private static Codec downloadOnce(Path libraryDir, URI repository, String classifier,
       String expectedSha256, long timeoutMillis) {
     Path target = libraryDir.resolve(jarFileName(ARTIFACT, VERSION, classifier));
     Path temp = target.resolveSibling(target.getFileName() + ".tmp");
     try {
       Files.createDirectories(libraryDir);
       // 流式下载：返回下载内容的实际 SHA-256（未配置期望哈希时也由 initialize 打印，供服主复制）
-      String actual = download(downloadUrl(baseUrl, GROUP, ARTIFACT, VERSION, classifier), temp,
-          timeoutMillis);
+      URI artifact = repository.resolve(relativeJarPath(GROUP, ARTIFACT, VERSION, classifier));
+      String actual = download(artifact, temp, timeoutMillis);
       lastDownloadedSha256 = actual;
       if (!Files.isRegularFile(temp) || Files.size(temp) <= 0L) {
         lastError = "下载文件为空";
@@ -828,7 +819,7 @@ public final class ZstdSupport {
    *
    * @return 下载内容的 SHA-256 十六进制小写摘要
    */
-  private static String download(String url, Path target, long budgetMillis) throws IOException {
+  private static String download(URI artifact, Path target, long budgetMillis) throws IOException {
     int connectTimeoutMillis = (int) Math.max(1L, Math.min(CONNECT_TIMEOUT_MILLIS, budgetMillis));
     int readTimeoutMillis = (int) Math.max(1L, Math.min(READ_TIMEOUT_MILLIS, budgetMillis));
     ExecutorService executor = Executors.newSingleThreadExecutor(runnable -> {
@@ -838,46 +829,35 @@ public final class ZstdSupport {
     });
     try {
       Callable<String> task = () -> {
-        HttpURLConnection connection =
-            (HttpURLConnection) URI.create(url).toURL().openConnection();
-        connection.setConnectTimeout(connectTimeoutMillis);
-        connection.setReadTimeout(readTimeoutMillis);
-        connection.setInstanceFollowRedirects(true);
-        connection.setRequestProperty("User-Agent", "MikuXrayNet");
-        MessageDigest digest;
-        try {
-          digest = MessageDigest.getInstance("SHA-256");
-        } catch (NoSuchAlgorithmException impossible) {
-          throw new IOException("JVM 缺少 SHA-256 实现", impossible);
+        if ("file".equalsIgnoreCase(artifact.getScheme())) {
+          try (InputStream in = Files.newInputStream(Path.of(artifact))) {
+            return copyAndHash(in, target);
+          }
         }
-        try (InputStream in = connection.getInputStream();
-            OutputStream out = Files.newOutputStream(target, StandardOpenOption.CREATE,
-                StandardOpenOption.TRUNCATE_EXISTING, StandardOpenOption.WRITE)) {
-          byte[] chunk = new byte[8192];
-          long total = 0L;
-          int read;
-          while ((read = in.read(chunk)) >= 0) {
-            if (read == 0) {
-              continue;
-            }
-            total += read;
-            if (total > MAX_DOWNLOAD_BYTES) {
-              throw new IOException("下载体积超过上限 " + MAX_DOWNLOAD_BYTES + " 字节，已拒绝：" + url);
-            }
-            digest.update(chunk, 0, read);
-            out.write(chunk, 0, read);
+        HttpURLConnection connection = (HttpURLConnection) artifact.toURL().openConnection();
+        try {
+          connection.setConnectTimeout(connectTimeoutMillis);
+          connection.setReadTimeout(readTimeoutMillis);
+          // 回环 HTTP 是本机直连来源；不让重定向把请求带出回环。
+          connection.setInstanceFollowRedirects("https".equalsIgnoreCase(artifact.getScheme()));
+          connection.setRequestProperty("User-Agent", "MikuXrayNet");
+          int status = connection.getResponseCode();
+          if (status < 200 || status >= 300) {
+            throw new IOException("镜像返回 HTTP " + status);
+          }
+          try (InputStream in = connection.getInputStream()) {
+            return copyAndHash(in, target);
           }
         } finally {
           connection.disconnect();
         }
-        return HexFormat.of().formatHex(digest.digest());
       };
       Future<String> future = executor.submit(task);
       return future.get(budgetMillis, TimeUnit.MILLISECONDS);
     } catch (TimeoutException exception) {
       // 三个数都写进失败原因：只报「超时」无法区分「连不上」与「连上收不完」，排查时会误导
       throw new IOException("下载超时（总等待 " + budgetMillis + "ms，连接 " + connectTimeoutMillis
-          + "ms，读取 " + readTimeoutMillis + "ms）：" + url, exception);
+          + "ms，读取 " + readTimeoutMillis + "ms）：" + artifact, exception);
     } catch (ExecutionException exception) {
       Throwable cause = exception.getCause() == null ? exception : exception.getCause();
       throw new IOException("下载失败：" + cause, cause);
@@ -899,6 +879,31 @@ public final class ZstdSupport {
     }
   }
 
+  private static String copyAndHash(InputStream in, Path target) throws IOException {
+    MessageDigest digest = newSha256();
+    try (OutputStream out = Files.newOutputStream(target)) {
+      byte[] chunk = new byte[8192];
+      long total = 0;
+      for (int read; (read = in.read(chunk)) != -1;) {
+        total += read;
+        if (total > MAX_DOWNLOAD_BYTES) {
+          throw new IOException("下载体积超过上限 " + MAX_DOWNLOAD_BYTES + " 字节");
+        }
+        out.write(chunk, 0, read);
+        digest.update(chunk, 0, read);
+      }
+    }
+    return HexFormat.of().formatHex(digest.digest());
+  }
+
+  private static MessageDigest newSha256() throws IOException {
+    try {
+      return MessageDigest.getInstance("SHA-256");
+    } catch (NoSuchAlgorithmException impossible) {
+      throw new IOException("JVM 缺少 SHA-256 实现", impossible);
+    }
+  }
+
   /**
    * 计算文件的 SHA-256 十六进制小写摘要。
    *
@@ -906,19 +911,14 @@ public final class ZstdSupport {
    * {@code initialize} 校验「本地已存在」的 jar（见 {@code matchesExpectedSha256}）。
    */
   static String sha256Hex(Path file) throws IOException {
-    try {
-      MessageDigest digest = MessageDigest.getInstance("SHA-256");
-      try (InputStream in = Files.newInputStream(file)) {
-        byte[] buffer = new byte[8192];
-        int read;
-        while ((read = in.read(buffer)) >= 0) {
-          digest.update(buffer, 0, read);
-        }
+    MessageDigest digest = newSha256();
+    try (InputStream in = Files.newInputStream(file)) {
+      byte[] buffer = new byte[8192];
+      for (int read; (read = in.read(buffer)) != -1;) {
+        digest.update(buffer, 0, read);
       }
-      return HexFormat.of().formatHex(digest.digest());
-    } catch (NoSuchAlgorithmException impossible) {
-      throw new IOException("JVM 缺少 SHA-256 实现", impossible);
     }
+    return HexFormat.of().formatHex(digest.digest());
   }
 
   /**
@@ -939,7 +939,7 @@ public final class ZstdSupport {
       UNVERIFIED_WARNING.set(false);
       HASH_MISMATCH_WARNING.set(false);
       LOCAL_HASH_MISMATCH_WARNING.set(false);
-    INSECURE_SOURCE_WARNING.set(false);
+      INSECURE_SOURCE_WARNING.set(false);
       DOWNLOAD_FAILURE_WARNING.set(false);
       AUTODOWNLOAD_DISABLED_WARNING.set(false);
     }

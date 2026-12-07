@@ -1,7 +1,7 @@
 package net.mikumc.mikuxraynet.cache;
 
-import static org.junit.jupiter.api.Assertions.assertFalse;
-import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 
 import org.junit.jupiter.api.Test;
 
@@ -13,32 +13,32 @@ class ZstdDownloadSourceTest {
 
   @Test
   void httpsIsAccepted() {
-    assertTrue(ZstdSupport.isSecureDownloadSource(null), "空值表示回落默认 https 地址");
-    assertTrue(ZstdSupport.isSecureDownloadSource("  "));
-    assertTrue(ZstdSupport.isSecureDownloadSource("https://repo1.maven.org/maven2"));
-    assertTrue(ZstdSupport.isSecureDownloadSource("HTTPS://Mirror.Example.COM/repo"));
+    assertNotNull(ZstdSupport.repositoryRoot(null), "空值表示回落默认 https 地址");
+    assertNotNull(ZstdSupport.repositoryRoot("  "));
+    assertNotNull(ZstdSupport.repositoryRoot("https://repo1.maven.org/maven2"));
+    assertNotNull(ZstdSupport.repositoryRoot("HTTPS://Mirror.Example.COM/repo"));
   }
 
   @Test
   void plainHttpIsRejected() {
-    assertFalse(ZstdSupport.isSecureDownloadSource("http://mirror.example.com/repo"),
+    assertNull(ZstdSupport.repositoryRoot("http://mirror.example.com/repo"),
         "明文下载源可被替换成任意 jar 并在本进程执行，必须拒绝");
-    assertFalse(ZstdSupport.isSecureDownloadSource("ftp://example.com/repo"));
+    assertNull(ZstdSupport.repositoryRoot("ftp://example.com/repo"));
   }
 
   @Test
   void repositoriesHaveAnAbsoluteDirectoryAndAnUnambiguousTransport() {
-    assertFalse(ZstdSupport.isSecureDownloadSource("file:relative-mirror"));
-    assertFalse(ZstdSupport.isSecureDownloadSource("file://remote.example.invalid/repository"));
-    assertFalse(ZstdSupport.isSecureDownloadSource("https:///missing-host"));
-    assertFalse(ZstdSupport.isSecureDownloadSource("[::1]"));
-    assertTrue(ZstdSupport.isSecureDownloadSource("http://[::1]:8080/repository"));
+    assertNull(ZstdSupport.repositoryRoot("file:relative-mirror"));
+    assertNull(ZstdSupport.repositoryRoot("file://remote.example.invalid/repository"));
+    assertNull(ZstdSupport.repositoryRoot("https:///missing-host"));
+    assertNull(ZstdSupport.repositoryRoot("[::1]"));
+    assertNotNull(ZstdSupport.repositoryRoot("http://[::1]:8080/repository"));
   }
 
   @Test
   void loopbackAndFileAreAllowedForSelfHostedTesting() {
-    assertTrue(ZstdSupport.isSecureDownloadSource("http://127.0.0.1:8080/repo"));
-    assertTrue(ZstdSupport.isSecureDownloadSource("http://localhost:8080/repo"));
-    assertTrue(ZstdSupport.isSecureDownloadSource("file:/srv/mirror"));
+    assertNotNull(ZstdSupport.repositoryRoot("http://127.0.0.1:8080/repo"));
+    assertNotNull(ZstdSupport.repositoryRoot("http://localhost:8080/repo"));
+    assertNotNull(ZstdSupport.repositoryRoot("file:/srv/mirror"));
   }
 }

@@ -13,6 +13,7 @@ import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.lang.reflect.Field;
 import java.net.InetSocketAddress;
+import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -133,8 +134,8 @@ class ZstdSupportTest {
     return server;
   }
 
-  private static String baseUrlOf(HttpServer server) {
-    return "http://127.0.0.1:" + server.getAddress().getPort();
+  private static URI repositoryOf(HttpServer server) {
+    return ZstdSupport.repositoryRoot("http://127.0.0.1:" + server.getAddress().getPort());
   }
 
   /** 收集日志行的测试用 Logger（不向父级传播，避免刷屏）。 */
@@ -407,7 +408,7 @@ class ZstdSupportTest {
   @Test
   void refusedDownloadFailsOpenWithoutLeftoverFiles(@TempDir Path libDir) throws Exception {
     ZstdSupport.Codec result =
-        ZstdSupport.downloadCodec(libDir, "http://127.0.0.1:1", 1);
+        ZstdSupport.downloadCodec(libDir, ZstdSupport.repositoryRoot("http://127.0.0.1:1"), null, 1);
 
     assertNull(result, "连接失败必须返回 null 而不是抛异常");
     try (var entries = Files.list(libDir)) {
@@ -431,7 +432,7 @@ class ZstdSupportTest {
     CountDownLatch release = new CountDownLatch(1);
     HttpServer server = serveStalling(requestReceived, release);
     try {
-      ZstdSupport.Codec result = ZstdSupport.downloadCodec(libDir, baseUrlOf(server), 1);
+      ZstdSupport.Codec result = ZstdSupport.downloadCodec(libDir, repositoryOf(server), null, 1);
 
       assertTrue(requestReceived.await(5, TimeUnit.SECONDS),
           "前置：本地服务必须真的接到请求（否则测到的是连接失败，而不是「连上不响应」）");
@@ -493,7 +494,7 @@ class ZstdSupportTest {
     HttpServer server = serveRepeated(chunkSize, count);
     try {
       ZstdSupport.Codec result =
-          ZstdSupport.downloadCodec(libDir, baseUrlOf(server), "0".repeat(64), 20);
+          ZstdSupport.downloadCodec(libDir, repositoryOf(server), "0".repeat(64), 20);
 
       assertNull(result, "超过体积上限的下载必须被拒绝（返回 null，交由上层回退内置压缩）");
       try (var entries = Files.list(libDir)) {
@@ -539,7 +540,8 @@ class ZstdSupportTest {
         .getCodeSource().getLocation().toURI());
     Files.copy(installed, artifact);
     String digest = ZstdSupport.sha256Hex(artifact);
-    String source = mirror.toUri().toASCIIString();
+    URI source = ZstdSupport.repositoryRoot(mirror.toUri().toASCIIString());
+    assertNotNull(source);
     Path library = root.resolve("lib");
 
     ZstdSupport.Codec codec = ZstdSupport.downloadCodec(library, source, digest, 15);
@@ -574,7 +576,7 @@ class ZstdSupportTest {
     HttpServer server = serve(body);
     try {
       ZstdSupport.Codec result =
-          ZstdSupport.downloadCodec(libDir, baseUrlOf(server), "0".repeat(64), 5);
+          ZstdSupport.downloadCodec(libDir, repositoryOf(server), "0".repeat(64), 5);
 
       assertNull(result, "SHA-256 不匹配必须拒绝该 jar（返回 null，交由上层回退内置压缩）");
       try (var entries = Files.list(libDir)) {
@@ -597,7 +599,7 @@ class ZstdSupportTest {
     HttpServer server = serve(body);
     try {
       // 该内容不是合法 jar → 加载必失败并返回 null；但「实际 SHA-256」必须已被计算出来
-      ZstdSupport.Codec result = ZstdSupport.downloadCodec(libDir, baseUrlOf(server), null, 5);
+      ZstdSupport.Codec result = ZstdSupport.downloadCodec(libDir, repositoryOf(server), null, 5);
       assertNull(result, "非 jar 内容无法加载（返回 null）");
       assertEquals(expected, ZstdSupport.lastDownloadedSha256(),
           "未配置期望哈希时仍必须计算并保留实际 SHA-256（供服主复制）");
