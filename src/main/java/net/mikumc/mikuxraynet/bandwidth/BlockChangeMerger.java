@@ -1172,8 +1172,7 @@ public final class BlockChangeMerger extends PacketAdapter implements Listener {
         // 同 flushInternal：登记簿先于 flushed 置位发布（顺序不可换，见那里的说明）。
         if (target.cancelledPackets > 0) {
           lateLog = lateWrites.begin(target.uuid, target.context);
-          LateWrites<WrappedBlockData> registeredLog = lateLog;
-          lateLease = new LateLogLease(flusher, () -> lateWrites.finish(target.uuid, registeredLog));
+          lateLease = leaseFor(target.uuid, lateLog);
         }
         // 与 flush 共用同一个「恰好处理一次」闸：谁先拿到 flushed 谁负责，另一方成 no-op
         if (!target.flushed.compareAndSet(false, true)) {
@@ -1229,7 +1228,7 @@ public final class BlockChangeMerger extends PacketAdapter implements Listener {
       }
     } finally {
       if (lateLease != null) {
-        lateLease.finishIfIdle();
+        lateLease.finishSubmission();
       }
     }
   }
@@ -1539,13 +1538,7 @@ public final class BlockChangeMerger extends PacketAdapter implements Listener {
     }
   }
 
-  /**
-   * 把一轮补正计划按 section 分组写出（每条独立兜底，失败计入既有 sendFailed 口径）。
-   *
-   * <p>{@code probeTail=true} 时给<b>最后一个</b> section 包挂上写出后复核：只针对该包写出的那几个坐标
-   * 再读一次版本（不重扫整批、不再挂回调），有更新就补一次。回调没到达时退化为「只有收尾校正」，
-   * 不会比不挂更差。
-   */
+  /** 每个已提交的区块段只复核本包坐标；回调产生的补写不再注册新回调。 */
   private void sendLatePlan(Player player, UUID playerId, PlayerPositionSnapshots.Session connection,
       WorldContext pinned, LateWrites<WrappedBlockData> lateLog, LatePlan<WrappedBlockData> plan,
       boolean probeTail, LateLogLease lease) {
@@ -1560,15 +1553,15 @@ public final class BlockChangeMerger extends PacketAdapter implements Listener {
       List<Update<WrappedBlockData>> blocks = section.getValue();
       // 每个 section 各挂一个复核：收尾轮没有「下一轮」，只给最后一个 section 挂会让其它 section 的
       // 「计划读取→入队」窗口无人复核（独审 B2）。每个 probe 只复读本包坐标，不重扫整批。
-      PacketPostListener post = probeTail && lease != null
+      PacketPostListener post = probeTail && lease != null && !orderingUnavailable.get()
           ? new TailOrderProbe(player, playerId, connection, pinned, blocks, plan.written(), lateLog, lease)
           : null;
       if (post != null) {
         lease.arm();
       }
       boolean sent = sendSection(player, section.getKey(), blocks, true, post);
-      if (post != null && (!sent || orderingUnavailable.get())) {
-        // 结构失败或已退回无标记发送：该包的回调不会到达，立刻释放这一份租约
+      if (post != null && !sent) {
+        // 构包失败且没有写出才在此归还；其他包改变的能力标志不是本包的回执。
         lease.release();
       }
       if (!sent) {
@@ -1582,21 +1575,15 @@ public final class BlockChangeMerger extends PacketAdapter implements Listener {
     lateCorrections.incrementAndGet();
   }
 
-  /**
-   * 登记簿租约：把 {@code lateWrites.finish} <b>延后到最后一个写出后回执执行完</b>。
-   *
-   * <p><b>为什么不能提前摘</b>：{@code deliver} 返回时包才刚入队，事件循环稍后才写出并触发 post 回调；
-   * 若此刻就把登记簿从 registry 摘掉，回调之前到达的直发 {@code record()} 找不到这本 log（record 只遍历
-   * registry），回调里的复核就看不见它——最后一次读/写之间的窗口重新被打开。
-   *
-   * <p>计数（每个 probe 一份）确保多 section 时「全部回调结束」才摘；另有 1s 兜底超时，
-   * 回调永不到达时强制摘表，不泄漏。
-   */
-  static final class LateLogLease {
+  private LateLogLease leaseFor(UUID playerId, LateWrites<WrappedBlockData> log) {
+    return new LateLogLease(flusher, () -> lateWrites.finish(playerId, log));
+  }
 
+  /** 发送方先持有一份；每个已挂的回调再持有一份。第一段回执可能早于第二段的提交。 */
+  static final class LateLogLease {
     private final ScheduledThreadPoolExecutor flusher;
     private final Runnable unregister;
-    private final AtomicInteger pending = new AtomicInteger();
+    private final AtomicInteger holders = new AtomicInteger(1);
     private final AtomicBoolean finished = new AtomicBoolean();
     private volatile ScheduledFuture<?> timeout;
 
@@ -1605,41 +1592,42 @@ public final class BlockChangeMerger extends PacketAdapter implements Listener {
       this.unregister = unregister;
     }
 
-    /** 挂一个回调前调用：租约在最后一个回调 {@code release()} 后才摘表。 */
     void arm() {
-      pending.incrementAndGet();
-      if (timeout == null) {
-        try {
-          timeout = flusher.schedule(this::finish, LATE_LEASE_TIMEOUT_MILLIS, TimeUnit.MILLISECONDS);
-        } catch (Throwable rejected) {
-          // 执行器已关闭（停用中）：不设兜底，由 finishIfIdle / 进程退出收口
-        }
-      }
+      holders.incrementAndGet();
     }
 
-    /** 回调结束（无论是否补写）调用一次。 */
     void release() {
-      if (pending.decrementAndGet() <= 0) {
+      if (holders.decrementAndGet() == 0) {
         finish();
       }
     }
 
-    /** 没有任何回调在飞时立刻摘表（正常收敛、被丢弃、异常等路径）。 */
-    void finishIfIdle() {
-      if (pending.get() <= 0) {
+    void finishSubmission() {
+      release();
+      if (finished.get()) {
+        return;
+      }
+      try {
+        ScheduledFuture<?> deadline = flusher.schedule(this::finish, LATE_LEASE_TIMEOUT_MILLIS,
+            TimeUnit.MILLISECONDS);
+        timeout = deadline;
+        // 最后一份回执可能在定时器登记期间返回。
+        if (finished.get()) {
+          deadline.cancel(false);
+        }
+      } catch (java.util.concurrent.RejectedExecutionException stopping) {
         finish();
       }
     }
 
     private void finish() {
-      if (!finished.compareAndSet(false, true)) {
-        return;
+      if (finished.compareAndSet(false, true)) {
+        ScheduledFuture<?> deadline = timeout;
+        if (deadline != null) {
+          deadline.cancel(false);
+        }
+        unregister.run();
       }
-      ScheduledFuture<?> scheduled = timeout;
-      if (scheduled != null) {
-        scheduled.cancel(false);
-      }
-      unregister.run();
     }
   }
 
@@ -2134,8 +2122,7 @@ public final class BlockChangeMerger extends PacketAdapter implements Listener {
         // happens-before：读到 flushed=true 的直发一定能看到这本登记簿。
         if (target.cancelledPackets > 0) {
           lateLog = lateWrites.begin(target.uuid, target.context);
-          LateWrites<WrappedBlockData> registeredLog = lateLog;
-          lateLease = new LateLogLease(flusher, () -> lateWrites.finish(target.uuid, registeredLog));
+          lateLease = leaseFor(target.uuid, lateLog);
         }
         // 「是否已冲刷」与缓冲读写共用同一把锁，保证不会边冲刷边追加
         if (!target.flushed.compareAndSet(false, true)) {
@@ -2236,7 +2223,7 @@ public final class BlockChangeMerger extends PacketAdapter implements Listener {
     } finally {
       if (lateLease != null) {
         // 只有在「没有回调在飞」时才摘登记簿；有回调在飞时由最后一个回调 release() 收口（独审 B3）
-        lateLease.finishIfIdle();
+        lateLease.finishSubmission();
       }
     }
     return true;

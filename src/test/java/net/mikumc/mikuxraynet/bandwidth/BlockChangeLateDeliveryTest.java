@@ -396,26 +396,89 @@ class BlockChangeLateDeliveryTest {
     UUID player = UUID.randomUUID();
     WorldContext world = context("world", 7L);
     var log = registry.begin(player, world);
-    // 定时器与正常冲刷共享执行器；测试只驱动提交/回执，不依赖墙钟或等待线程。
-    try (var timer = new ScheduledThreadPoolExecutor(0) {
-      @Override
-      public java.util.concurrent.ScheduledFuture<?> schedule(Runnable job, long delay,
-          java.util.concurrent.TimeUnit unit) {
-        return super.schedule(job, 1, java.util.concurrent.TimeUnit.DAYS);
-      }
-    }) {
-      timer.setExecuteExistingDelayedTasksAfterShutdownPolicy(false);
+    try (var timer = new ManualLeaseTimer()) {
       var lease = new BlockChangeMerger.LateLogLease(timer, () -> registry.finish(player, log));
       lease.arm();
       lease.release(); // 第一段已经写出；发送方尚未提交第二段。
       lease.arm();
       registry.record(player, world, List.of(at(X, Y + 16, Z, "AIR")));
-      lease.finishIfIdle(); // 发送方结束，第二段仍在途。
+      lease.finishSubmission(); // 发送方结束，第二段仍在途。
       var plan = BlockChangeMerger.planLateCorrections(one(X, Y + 16, Z, "SAND"), log, none());
-      assertTrue(plan.entries().containsKey(new BlockChangeMerger.Coord(X, Y + 16, Z)),
-          "第一段先回执时，第二段仍须收到同格的新状态");
+      var latest = plan.entries().get(new BlockChangeMerger.Coord(X, Y + 16, Z));
+      assertTrue(latest != null, "第一段先回执时，第二段仍须收到同格的新状态");
+      assertEquals("AIR", latest.data());
       lease.release();
       assertTrue(registry.isEmpty(), "发送方和最后一个回执结束后才摘除登记簿");
+    }
+  }
+
+  @Test
+  void inlineCallbacksAndAnEmptyBatchNeedNoTimeout() {
+    try (var timer = new ManualLeaseTimer()) {
+      var removals = new java.util.concurrent.atomic.AtomicInteger();
+      var lease = new BlockChangeMerger.LateLogLease(timer, removals::incrementAndGet);
+      lease.arm();
+      lease.release();
+      lease.arm();
+      lease.release();
+      assertEquals(0, removals.get());
+      lease.finishSubmission();
+      assertEquals(1, removals.get());
+      new BlockChangeMerger.LateLogLease(timer, removals::incrementAndGet).finishSubmission();
+      assertEquals(2, removals.get());
+      assertTrue(timer.getQueue().isEmpty());
+      assertEquals(0, timer.schedules);
+    }
+  }
+
+  @Test
+  void missingCallbackExpiresOnceAndALateCallbackDoesNotUnregisterAgain() {
+    try (var timer = new ManualLeaseTimer()) {
+      var removals = new java.util.concurrent.atomic.AtomicInteger();
+      var lease = new BlockChangeMerger.LateLogLease(timer, removals::incrementAndGet);
+      lease.arm();
+      assertEquals(0, timer.schedules, "尚在提交时不应启动回执超时");
+      lease.finishSubmission();
+      assertEquals(0, removals.get());
+      assertEquals(1, timer.schedules);
+      assertEquals(1000L, timer.delayMillis);
+      timer.getQueue().element().run(); // 手动推进真实的 ScheduledFuture，不等待墙钟。
+      assertEquals(1, removals.get());
+      lease.release();
+      assertEquals(1, removals.get());
+    }
+  }
+
+  @Test
+  void stoppedExecutorCannotStrandARegistration() {
+    try (var timer = new ManualLeaseTimer()) {
+      var removals = new java.util.concurrent.atomic.AtomicInteger();
+      var lease = new BlockChangeMerger.LateLogLease(timer, removals::incrementAndGet);
+      lease.arm();
+      timer.shutdown();
+      lease.finishSubmission();
+      assertEquals(1, removals.get());
+      lease.release();
+      assertEquals(1, removals.get());
+    }
+  }
+
+  private static final class ManualLeaseTimer extends ScheduledThreadPoolExecutor {
+    int schedules;
+    long delayMillis;
+
+    ManualLeaseTimer() {
+      super(1);
+      setRemoveOnCancelPolicy(true);
+      setExecuteExistingDelayedTasksAfterShutdownPolicy(false);
+    }
+
+    @Override
+    public java.util.concurrent.ScheduledFuture<?> schedule(Runnable task, long delay,
+        java.util.concurrent.TimeUnit unit) {
+      schedules++;
+      delayMillis = unit.toMillis(delay);
+      return super.schedule(task, 1, java.util.concurrent.TimeUnit.DAYS);
     }
   }
 
@@ -449,7 +512,7 @@ class BlockChangeLateDeliveryTest {
       assertTrue(begin >= 0, signature + " 必须在封存前发布登记簿");
       assertTrue(cas > begin,
           "登记簿必须发布在 flushed 置位之前：置位后封包线程不再往缓冲记账，中间不能有记账真空");
-      assertTrue(body.contains("new LateLogLease("),
+      assertTrue(body.contains("leaseFor(target.uuid, lateLog)"),
           signature + " 必须在封存时创建租约（摘表由租约统一收口，不在 finally 直接 finish）");
     }
 
@@ -474,17 +537,12 @@ class BlockChangeLateDeliveryTest {
     assertTrue(sendLate.contains("probeTail && lease != null") && !sendLate.contains("--remaining"),
         "每个 section 各自持有独立回调，不再按「最后一个」挑选");
     assertTrue(sendLate.contains("lease.arm()") && sendLate.contains("lease.release()"),
-        "发送失败/能力闸回落时必须释放该份租约：回调不会到达");
-    String lease = methodBody(merger, "static final class LateLogLease {");
-    assertTrue(lease.contains("LATE_LEASE_TIMEOUT_MILLIS"),
-        "回调永不到达时必须靠租约超时兜底摘表（不泄漏）");
-    assertTrue(lease.contains("unregister.run()") && lease.contains("finished.compareAndSet"),
-        "摘表必须一次性完成（引用计数归零 + CAS），不得重复 finish");
+        "本包构造失败时释放本次预留，不拿全局能力标记代替单包回执");
     for (String signature : new String[] {
         "private boolean flushInternal(Pending target) {",
         "private void discard(Pending target, ThrottleStats.DiscardSource source, String destination) {"}) {
       String body = methodBody(merger, signature);
-      assertTrue(body.contains("lateLease.finishIfIdle()"),
+      assertTrue(body.contains("lateLease.finishSubmission()"),
           signature + " 必须在「没有回调在飞」时才摘表（B3），不能在 deliver 返回时就 finish");
       assertFalse(body.contains("lateWrites.finish("),
           signature + " 不得直接摘表：摘表统一走租约");
