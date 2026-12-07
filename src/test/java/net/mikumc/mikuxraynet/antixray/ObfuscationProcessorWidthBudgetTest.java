@@ -236,6 +236,34 @@ class ObfuscationProcessorWidthBudgetTest {
   }
 
   @Test
+  void growthWithAnUnusedPaletteEntryDoesNotChangeUnrelatedBlocks() {
+    int[] indices = new int[4096];
+    int[] palette = fullFourBitPalette(indices);
+    indices[111] = 0; // 第 16 个条目不再被引用；线上的 4 位调色板仍有 16 个条目。
+    int ore = 273;
+    indices[ore] = 1;
+    byte[] source = indirectChunk(4, palette, indices);
+    int[] expected;
+    try (Chunk chunk = codec().decode(source, 1)) {
+      expected = chunk.getSection(0).readAllBlockStates();
+    }
+    assertEquals(DIAMOND_ORE, expected[ore]);
+    expected[ore] = NETHERRACK;
+    for (boolean strict : new boolean[] {false, true}) {
+      ObfuscationProcessor processor = new ObfuscationProcessor(codec(), blockId -> true,
+          targets(DIAMOND_ORE), new int[] {NETHERRACK}, new int[] {1}, false, true,
+          new ObfuscationProcessor.PaletteOptions(strict, true), true);
+      var result = processor.rewrite(source, 1, 42L);
+      assertTrue(result.changed(), "合法区块应完成替换，strict=" + strict);
+      try (Chunk decoded = codec().decode(result.data(), 1)) {
+        assertArrayEquals(expected, decoded.getSection(0).readAllBlockStates(),
+            "扩容重排后即使条目数仍是 16，也只应改动目标格，strict=" + strict);
+        assertArrayEquals(result.data(), decoded.finalizeOutput());
+      }
+    }
+  }
+
+  @Test
   void disabledBudgetKeepsLegacyPath() {
     // 关闭 width-budget（P0-1 之前行为）：替换照常 grow，且不裁剪——
     // 虽然替换后只剩 16 条（本可落回 4 位），位宽仍停留在 grow 后的 5 位。
