@@ -148,21 +148,7 @@ class ThrottlePipelineTest {
     assertFalse(ThrottlePipeline.plan(
         config("entity-packets:\n  skip-zero-movement: false\n"), true).entityPackets(),
         "skip-zero-movement=false 时不注册（行为开关优先）");
-  }
-
-  /**
-   * 回归：「已在运行」的判定必须是 {@code startLocked()} 的<b>第一条</b>语句（先于
-   * {@code cleanupIncomplete = false} 与 {@code retryFailedCloses()}）。
-   *
-   * <p>为什么这条顺序如此重要：紧随判定之后的 {@code retryFailedCloses()} 会注销字段里的模块——那是为
-   * 「上一次 stop() 注销失败、刻意保留的句柄」准备的。一旦把重试排在运行态判定之前，重复 start() 就会把
-   * <b>当前正在运行</b>的模块全部关掉，随后又因 started 已为 true 而返回，留下「started=true 但模块全被
-   * 注销」的半死状态：监听器没了，诊断却仍报已启用，玩家侧的实体剔除/省包全部静默失效。
-   *
-   * <p>本测试把 {@code started} 与 {@code cleanupIncomplete} 都预置为 true 再连续 start() 两次，
-   * 用三个可观测断言钉住「判定在最前且完全没触碰状态」：① {@code cleanupIncomplete} 必须保持 true
-   * （判定先于复位）；② 五个模块字段必须保持 null（没有注册、也没有被 retryFailedCloses 注销）；
-   * ③ 日志只出现两次「已处于运行状态」的短路消息、零 WARNING（判定若被挪到依赖探测之后会打出
+  /** 已在运行时，重复启动必须先短路：不清理活模块，也不重置上次记录的状态。 */
    * 「未检测到 ProtocolLib」等 WARNING）。
    */
   @Test
@@ -290,7 +276,7 @@ class ThrottlePipelineTest {
     return field.getBoolean(pipeline);
   }
 
-  /** 五个模块字段必须全为 null：既没注册，也没被 retryFailedCloses 注销成「半死」状态。 */
+  /** 核对实际模块句柄，而不只看配置推导的注册计划。 */
   private static void assertNoModulesRegistered(ThrottlePipeline pipeline) throws Exception {
     for (String name : MODULE_FIELDS) {
       assertNull(field(pipeline, name), "模块字段 " + name + " 必须为 null（未注册/未残留）");

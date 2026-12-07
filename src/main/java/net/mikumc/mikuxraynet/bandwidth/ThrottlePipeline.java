@@ -1,6 +1,5 @@
 package net.mikumc.mikuxraynet.bandwidth;
 
-import com.comphenix.protocol.AsynchronousManager;
 import com.comphenix.protocol.ProtocolLibrary;
 import com.comphenix.protocol.ProtocolManager;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -28,9 +27,7 @@ import org.bukkit.plugin.Plugin;
  *   <li>{@link LatencyMonitor} 高延迟降视距（{@code latency.enabled}，需持续超阈值）。</li>
  * </ul>
  * 任一模块的 {@code enabled=false} 都意味着它<b>完全不注册</b>（不建监听器、不起任务、不产生任何开销），
- * 而不是「注册了但不生效」。不具备 ProtocolLib 时：变更合并在 {@link #start()} 里被显式停用，
- * 零位移取消与 AFK 丢包则由 {@link #register} 捕获构造/启动期异常兜底停用（启动失败会先对该实例
- * 调用 {@code stop()} 撤销已注册的监听与已调度的任务），其余模块仍可用。
+ * 而不是「注册了但不生效」。未安装 ProtocolLib 时不装配三个封包子模块；实体剔除与视距调整仍按自身配置启用。
  */
 public final class ThrottlePipeline {
 
@@ -219,38 +216,26 @@ public final class ThrottlePipeline {
 
   /** 装配主体（调用方已持有 {@link #lifecycleLock}）。 */
   private void startLocked() {
-    // <b>先判「是否已在运行」，再碰任何字段</b>：重复 start() 必须直接返回，绝不能走到下面的
-    // retryFailedCloses()——那会把当前<b>正在运行</b>的模块当成「上次残留」关掉，随后 CAS 又因
-    // started 已为 true 而返回，最终留下「started=true 但所有模块都已被注销」的半死状态。
+    // 重复 start 不能把正在工作的模块当作上次注销失败的残留句柄。
     if (started.get()) {
       plugin.getLogger().fine("带宽优化管线已处于运行状态，忽略重复的 start()（已启动的模块不会被重复注册）");
       return;
     }
-    // 先复位「上次停用有清理失败」标志，再重试——顺序不能反：
-    // 重试失败时 close() 会把它重新置位，复位若放在重试之后就会把这条真实告警抹掉。
     cleanupIncomplete = false;
-    // 走到这里说明本管线<b>当前未运行</b>，字段里若还留着模块，只可能是上一次 stop() 注销失败（刻意保留）。
-    // 即使本次配置把带宽整体关掉了，也要先把它们清干净，否则会一直挂到进程退出。
-    retryFailedCloses();
+    closeRegisteredModules();
     if (!config.enabled()) {
       plugin.getLogger().fine("带宽优化已在配置中关闭（bandwidth.yml: enabled=false）");
       return;
     }
-    // 先置位再装配：装配中途若抛出非预期异常，调用方的 stop() 仍能进入清理分支撤销已注册的模块；
-    // 若留在末尾，半途异常会让 started 保持 false，stop() 直接返回，监听与任务永久残留（反复 reload 累积）。
-    // 同锁内刚确认过 started == false，这里直接 set 即可（重复 start 已在方法开头拦下）。
     started.set(true);
 
     ProtocolManager protocolManager = null;
-    AsynchronousManager asynchronousManager = null;
     if (DependencyGuard.isProtocolLibPresent()) {
       try {
         protocolManager = ProtocolLibrary.getProtocolManager();
-        asynchronousManager = protocolManager.getAsynchronousManager();
       } catch (Throwable throwable) {
         plugin.getLogger().log(Level.WARNING, "ProtocolLib 初始化失败，依赖封包通道的带宽子模块停用", throwable);
         protocolManager = null;
-        asynchronousManager = null;
       }
     } else {
       plugin.getLogger().warning("未检测到 ProtocolLib：零位移取消、方块变更合并、AFK 丢包停用");
@@ -258,7 +243,6 @@ public final class ThrottlePipeline {
 
     // 供 lambda 捕获的最终引用（上面的探测过程可能重新赋值，故此处固化为 final）
     final ProtocolManager manager = protocolManager;
-    final AsynchronousManager asynchronous = asynchronousManager;
 
     // 依配置推导注册计划：未启用的模块在此完全不注册（不建监听器、不起任务、零开销）
     ModulePlan plan = plan(config);
@@ -332,61 +316,29 @@ public final class ThrottlePipeline {
     }
   }
 
-  /** 注销全部子模块；可重复调用，异常安全（并发调用时恰好一个线程执行清理）。 */
   public void stop() {
     synchronized (lifecycleLock) {
-      stopLocked();
+      started.set(false);
+      closeRegisteredModules();
     }
   }
 
-  /** 拆除主体（调用方已持有 {@link #lifecycleLock}）。 */
-  private void stopLocked() {
-    started.set(false);
-    // 注销失败的模块<b>保留字段</b>，以便下一次 stop() 重试。
-    //
-    // 旧实现无论成败都在末尾把 5 个字段全部置空：一旦某个模块的 stop() 抛异常（ProtocolLib 注销被拒、
-    // 插件已停用时 HandlerList.unregisterAll 抛 IllegalPluginAccessException 等），它的监听器/任务仍挂在
-    // 已停用的插件上，而管线再也拿不到句柄、无法重试——热重载后新管线会再注册一个同类型 adapter，
-    // 同一批包被两个 adapter 处理（统计计数成倍虚增，且旧 adapter 的索引已被清空 → 白名单恒失效）。
-    // 保留字段 + 重试是唯一能在本类内部收口的做法；同时把 WARNING 文案改成能反映真实后果的说明。
-    if (close("高延迟降视距", latencyMonitor, LatencyMonitor::stop)) {
+  /** 先判句柄再求值方法引用，否则 JVM 会在无 ProtocolLib 的服上链接从未启用的模块。 */
+  private void closeRegisteredModules() {
+    // 按注册的逆序注销；失败的句柄保留，供再次 stop 或重新装配前重试。
+    if (latencyMonitor != null && close("高延迟降视距", latencyMonitor, LatencyMonitor::stop)) {
       latencyMonitor = null;
     }
-    if (close("AFK 降级", afkTracker, AfkTracker::stop)) {
+    if (afkTracker != null && close("AFK 降级", afkTracker, AfkTracker::stop)) {
       afkTracker = null;
     }
-    if (close("实体剔除（射线遮挡 / 视锥剔除）", entityCuller, EntityCuller::stop)) {
+    if (entityCuller != null && close("实体剔除（射线遮挡 / 视锥剔除）", entityCuller, EntityCuller::stop)) {
       entityCuller = null;
     }
-    if (close("方块变更合并", blockChangeMerger, BlockChangeMerger::stop)) {
+    if (blockChangeMerger != null && close("方块变更合并", blockChangeMerger, BlockChangeMerger::stop)) {
       blockChangeMerger = null;
     }
-    if (close("零位移实体包取消", entityPacketFilter, EntityPacketFilter::stop)) {
-      entityPacketFilter = null;
-    }
-  }
-
-  /**
-   * 重试上一次 {@link #stop()} 中注销失败的模块。
-   *
-   * <p>这些模块的字段被刻意保留（见 {@link #stopLocked()}）：本方法在重新装配之前把它们再注销一次，
-   * 尽最大可能避免「旧监听器 + 新监听器同时生效」。仍然失败时只保留字段与 WARNING（下次还有机会），
-   * 绝不影响新管线的装配。
-   */
-  private void retryFailedCloses() {
-    if (close("高延迟降视距", latencyMonitor, LatencyMonitor::stop)) {
-      latencyMonitor = null;
-    }
-    if (close("AFK 降级", afkTracker, AfkTracker::stop)) {
-      afkTracker = null;
-    }
-    if (close("实体剔除（射线遮挡 / 视锥剔除）", entityCuller, EntityCuller::stop)) {
-      entityCuller = null;
-    }
-    if (close("方块变更合并", blockChangeMerger, BlockChangeMerger::stop)) {
-      blockChangeMerger = null;
-    }
-    if (close("零位移实体包取消", entityPacketFilter, EntityPacketFilter::stop)) {
+    if (entityPacketFilter != null && close("零位移实体包取消", entityPacketFilter, EntityPacketFilter::stop)) {
       entityPacketFilter = null;
     }
   }
@@ -491,9 +443,6 @@ public final class ThrottlePipeline {
    *         {@code false} 表示注销抛了异常、句柄<b>必须保留</b>以便下次重试
    */
   private <T> boolean close(String name, T module, ModuleStopper<T> stopper) {
-    if (module == null) {
-      return true;
-    }
     try {
       stopper.stop(module);
       return true;
