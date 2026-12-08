@@ -464,11 +464,21 @@ public final class Diagnostics {
      * 应看有效命中率 {@code (hits - payloadRejected) / (hits + misses)}
      * （分母即全部查询次数，因为被拒的命中是 {@code hits} 的子集）。
      */
-    public record DiskCache(long hits, long misses, int entries, int openFiles,
+    public record DiskCache(boolean running, long hits, long misses, int entries, int openFiles,
         long expiredRemoved, long configMismatchRemoved, long payloadRejected,
         long rejectedByCapacity, long rejectedBySize, long rejectedByBacklog, long errors,
         // 「读到了但用不上」的两个子项：内容过期（正常失效）与信封/数据故障（负载损坏或格式不符）
         long payloadRejectedSourceHash, long payloadRejectedEnvelopeFault) {
+
+      /** 旧调用提供的是已装配缓存的计数；缺少实例使用 EMPTY，不从零计数猜运行状态。 */
+      public DiskCache(long hits, long misses, int entries, int openFiles, long expiredRemoved,
+          long configMismatchRemoved, long payloadRejected, long rejectedByCapacity,
+          long rejectedBySize, long rejectedByBacklog, long errors, long payloadRejectedSourceHash,
+          long payloadRejectedEnvelopeFault) {
+        this(true, hits, misses, entries, openFiles, expiredRemoved, configMismatchRemoved,
+            payloadRejected, rejectedByCapacity, rejectedBySize, rejectedByBacklog, errors,
+            payloadRejectedSourceHash, payloadRejectedEnvelopeFault);
+      }
 
       /** 兼容构造（不含两个子项，等价于全 0）：面板只写「无法原子比较」的中性口径，不判故障。 */
       public DiskCache(long hits, long misses, int entries, int openFiles, long expiredRemoved,
@@ -480,7 +490,7 @@ public final class Diagnostics {
 
       /** 磁盘缓存未启用时的零值兜底。 */
       public static final DiskCache EMPTY =
-          new DiskCache(0L, 0L, 0, 0, 0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L);
+          new DiskCache(false, 0L, 0L, 0, 0, 0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L);
 
       /** 真正用上的命中数（读到条目且负载可用）；被 {@code payloadRejected} 拒掉的不计入。 */
       public long effectiveHits() {
@@ -1207,7 +1217,7 @@ public final class Diagnostics {
         : new Snapshot.Pool(pool.poolSize(), pool.activeCount(), pool.queueSize(),
             pool.queueCapacity());
     Snapshot.DiskCache diskCacheSnapshot = diskCache == null ? Snapshot.DiskCache.EMPTY
-        : new Snapshot.DiskCache(diskCache.stats().hits.sum(), diskCache.stats().misses.sum(),
+        : new Snapshot.DiskCache(diskCache.usable(), diskCache.stats().hits.sum(), diskCache.stats().misses.sum(),
             diskCache.entries(), diskCache.openRegionFiles(),
             diskCache.stats().expiredRemoved.sum(),
             diskCache.stats().configMismatchRemoved.sum(),
@@ -1507,7 +1517,7 @@ public final class Diagnostics {
         // 该计数混合了「读超时按未命中降级」（属于设计内的 fail-open，不代表故障）与真实读写异常，
         // 只看数字会把正常的超时降级当成故障，故在文案里写明口径。
         + "，异常 " + s.diskCache().errors() + "（含读超时降级与真实异常）");
-    List<String> diskHints = s.antiXray() == null ? List.of()
+    List<String> diskHints = s.antiXray() == null || !s.diskCache().running() || !s.antiXray().diskCache().enabled() ? List.of()
         : diskWatermarkHints(s.diskCache().openFiles(), s.antiXray().diskCache().maxOpenFiles(),
             s.antiXray().diskCache().maxEntries(), s.antiXray().diskCache().maxRegionFiles());
     if (!diskHints.isEmpty()) {
@@ -1701,18 +1711,18 @@ public final class Diagnostics {
         + "）";
   }
 
-  /**
-   * 磁盘缓存当前状态的中文短语：配置未加载 / 配置关闭 / 已启用（尚无数据）/ 已启用。
-   *
-   * <p>「尚无数据」与「配置关闭」必须分开：前者是空缓存（首启或被整体清理），后者是功能没开；
-   * 命中率排查时这两者的处置完全不同（前者等积累，后者去开配置）。
-   */
+  /** 配置可热重读，磁盘实例只能重启时装配。显示实况，并单列与配置不一致的情况。 */
   private static String diskCacheState(Snapshot s) {
+    boolean running = s.diskCache().running();
     if (s.antiXray() == null) {
-      return "配置未加载";
+      return running ? "已启用（配置未加载）" : "配置未加载";
     }
-    if (!s.antiXray().diskCache().enabled()) {
-      return "未启用（disk-cache.enabled=false）";
+    boolean configured = s.antiXray().diskCache().enabled();
+    if (!running) {
+      return configured ? "未运行（配置已启用；请查启动日志）" : "未启用（disk-cache.enabled=false）";
+    }
+    if (!configured) {
+      return "仍在运行（配置已关闭，重启生效）";
     }
     return s.diskCache().openFiles() > 0 || s.diskCache().entries() > 0 ? "已启用" : "已启用（尚无数据）";
   }

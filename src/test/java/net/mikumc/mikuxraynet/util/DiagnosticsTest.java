@@ -78,6 +78,10 @@ class DiagnosticsTest {
   }
 
   private static Diagnostics.Snapshot withAntiXray(AntiXrayConfig antiXray) {
+    return withDisk(antiXray, Diagnostics.Snapshot.DiskCache.EMPTY);
+  }
+
+  private static Diagnostics.Snapshot withDisk(AntiXrayConfig antiXray, Diagnostics.Snapshot.DiskCache disk) {
     return new Diagnostics.Snapshot(
         new Diagnostics.Snapshot.Env(true, true, false, true, 0, "Paper", "25", ""),
         Diagnostics.Snapshot.Rewrite.EMPTY,
@@ -86,9 +90,31 @@ class DiagnosticsTest {
         Diagnostics.Snapshot.Occlusion.EMPTY,
         Diagnostics.Snapshot.Throttle.EMPTY,
         Diagnostics.Snapshot.Pool.EMPTY,
-        Diagnostics.Snapshot.DiskCache.EMPTY,
+        disk,
         Diagnostics.Snapshot.ChunkAccessor.EMPTY,
         antiXray, null);
+  }
+
+  @Test
+  void diskCacheStatusSeparatesConfigurationFromTheRuntimeInstance() {
+    var enabled = antiXray("disk-cache:\n  enabled: true\n");
+    var disabled = antiXray("disk-cache:\n  enabled: false\n");
+    var idle = new Diagnostics.Snapshot.DiskCache(0L, 0L, 0, 0, 0L, 0L, 0L, 0L, 0L, 0L, 0L);
+    var unused = Diagnostics.Snapshot.DiskCache.EMPTY;
+    var failed = withDisk(enabled, unused);
+    String status = String.join("\n", Diagnostics.formatStatus(failed));
+    String label = "磁盘缓存：未运行（配置已启用；请查启动日志）";
+    assertTrue(status.contains(label), status);
+    assertFalse(status.contains("磁盘缓存提示："));
+    assertTrue(Diagnostics.formatDump(failed, "test").contains(label));
+    assertTrue(String.join("\n", Diagnostics.formatStatus(withDisk(enabled, idle)))
+        .contains("磁盘缓存：已启用（尚无数据）"));
+    assertTrue(String.join("\n", Diagnostics.formatStatus(withDisk(disabled, unused)))
+        .contains("磁盘缓存：未启用（disk-cache.enabled=false）"));
+    assertTrue(String.join("\n", Diagnostics.formatStatus(withDisk(disabled, idle)))
+        .contains("磁盘缓存：仍在运行（配置已关闭，重启生效）"));
+    assertTrue(String.join("\n", Diagnostics.formatStatus(withDisk(enabled, fixed().diskCache())))
+        .contains("磁盘缓存：已启用｜"));
   }
 
   /**
