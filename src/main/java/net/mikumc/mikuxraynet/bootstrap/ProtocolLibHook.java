@@ -163,6 +163,7 @@ public final class ProtocolLibHook {
     listener = null;
     asyncListenerHandler = null;
     asynchronousManager = null;
+    protocolManager = null;
     // 两步注销各自 try：Bukkit 钩子清理失败不应连带跳过异步监听器注销（否则 handler 永久留在
     // ProtocolLib 里，回调继续跑，热重载逐代累积）。
     if (current != null) {

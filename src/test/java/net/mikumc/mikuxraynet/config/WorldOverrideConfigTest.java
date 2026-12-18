@@ -6,6 +6,7 @@ import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.util.List;
 import net.mikumc.mikuxraynet.config.AntiXrayConfig.Dimension;
 import net.mikumc.mikuxraynet.config.AntiXrayConfig.ObfuscationMode;
 import net.mikumc.mikuxraynet.config.AntiXrayConfig.ReplacementBand;
@@ -149,6 +150,56 @@ class WorldOverrideConfigTest {
     assertEquals(2, config.matchOverride("world_resource_"), "通配 * 允许空后缀");
     assertEquals(-1, config.matchOverride("unlisted"), "未匹配返回 -1（用维度默认）");
     assertEquals(-1, config.matchOverride(null), "null 世界名返回 -1");
+  }
+
+  @Test
+  void matchingKeepsDeclarationIndexesAndResolvesEnabledPerDimension() {
+    AntiXrayConfig config = config("""
+        world-overrides:
+          'abc*': {enabled: false}
+          '*xyz': {enabled: true}
+          abc_hub: {mode: enclosed}
+          'x*z': {enabled: false}
+          'x**z': {enabled: true}
+        """);
+
+    for (int i = 0; i < 2; i++) {
+      assertEquals(0, config.matchOverride("abcxyz"), "等长通配取声明靠前的一项");
+      assertFalse(config.antiXrayAppliesTo("abcxyz"));
+      assertEquals(2, config.matchOverride("abc_hub"), "精确名优先，并保留原声明下标");
+      assertTrue(config.enabledForWorld("abc_hub", Dimension.NORMAL));
+      assertFalse(config.enabledForWorld("abc_hub", Dimension.THE_END),
+          "精确段没写 enabled 时沿用当前维度，不能缓存上一次调用的维度开关");
+      assertTrue(config.antiXrayAppliesTo("abc_hub"), "只判世界开关时不判断维度");
+      assertEquals(4, config.matchOverride("xz"), "连续星号可匹配空串，优先级仍按原模式长度");
+      assertTrue(config.enabledForWorld("xz", Dimension.THE_END));
+      assertEquals(-1, config.matchOverride("ABC_HUB"), "未匹配结果也要保持大小写敏感");
+    }
+  }
+
+  @Test
+  void bothWorldListsTreatRegexQuoteTerminatorsAsLiteralText() {
+    String pattern = "zone\\E_*_[x]**?*\\E";
+    AntiXrayConfig config = config("world-overrides:\n  '" + pattern + "': {enabled: false}\n");
+    WorldBlacklistConfig blacklist = WorldBlacklistConfig.fromPatterns(List.of(pattern));
+    for (String name : List.of("zone\\E_42_[x]foo?bar\\E", "zone\\E__[x]?\\E")) {
+      assertEquals(0, config.matchOverride(name));
+      assertTrue(config.worldOverrides().getFirst().globMatches(name));
+      assertTrue(blacklist.isBlacklisted(name));
+    }
+    for (String name : List.of("zone_42_[x]foo?bar\\E", "zone\\E__x?\\E", "zone\\E__[x]?")) {
+      assertEquals(-1, config.matchOverride(name));
+      assertFalse(blacklist.isBlacklisted(name));
+    }
+  }
+
+  @Test
+  void repeatedLiteralSegmentsCannotOverlapOrConsumeTheRequiredSuffix() {
+    AntiXrayConfig config = config("world-overrides:\n  '*aa*aa': {enabled: true}\n");
+    assertEquals(0, config.matchOverride("aaaa"));
+    assertEquals(0, config.matchOverride("aaxaaYaa"));
+    assertEquals(-1, config.matchOverride("aaa"));
+    assertEquals(-1, config.matchOverride("aaaax"));
   }
 
   // ---------------------------------------------------------- configHash

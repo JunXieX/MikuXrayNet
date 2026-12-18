@@ -5,7 +5,9 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.util.List;
+import java.util.StringJoiner;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Function;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 import org.bukkit.configuration.InvalidConfigurationException;
@@ -40,26 +42,13 @@ public final class MikuConfig {
   /** 「带宽配置项超过安全上限被钳制」WARN 的进程级一次性闸门。 */
   private final AtomicBoolean bandwidthClampWarned = new AtomicBoolean();
 
-  /**
-   * 同一代的配置的不可变持有者（反矿透 + 带宽 + 世界黑名单）。
-   *
-   * <p><b>为什么要成对发布</b>：这些配置由同一次 {@link #load()} 一起生成。若各自用一个 volatile
-   * 字段分别写入，reload 瞬间读者可能读到「新一代反矿透 + 旧一代带宽」的混合对（或反之）——一次请求
-   * 里两个模块会按不同代的口径行事，难以复现与排查。改为把这些不可变对象放进同一个 holder、<b>一次
-   * volatile 写替换</b>，读者从单一 volatile 读取出 holder 后看到的必然是同一代的一整组配置。
-   */
+  /** 配置和对应的回退说明一次发布，解析过程中仍可读取上一轮的完整结果。 */
   private record Loaded(AntiXrayConfig antiXray, BandwidthConfig bandwidth,
-      WorldBlacklistConfig blacklist) {
+      WorldBlacklistConfig blacklist, String fallbackNote) {
   }
 
-  /** 当前生效的配置组；首次 {@link #load()} 之前为 {@code (null, null, 空名单)}。整体一次替换。 */
-  private volatile Loaded loaded = new Loaded(null, null, WorldBlacklistConfig.fromPatterns(List.of()));
-
-  /**
-   * 最近一次加载的回退说明（{@code null} = 正常）：解析失败时用于在重载回显里如实告知管理员
-   * 「你刚改的文件没有被采用」。由加载线程写、命令线程读，故为 {@code volatile}。
-   */
-  private volatile String fallbackNote;
+  /** 首次加载前黑名单为空，另两份配置在首次加载失败时才创建内置默认值。 */
+  private volatile Loaded loaded = new Loaded(null, null, WorldBlacklistConfig.fromPatterns(List.of()), null);
 
   public MikuConfig(Plugin plugin) {
     this.plugin = plugin;
@@ -74,21 +63,21 @@ public final class MikuConfig {
    * 兜底：解析成功则替换，失败则保留上一份有效值（首次加载即失败则回落到内置默认），
    * 保证 {@link #antiXray()} / {@link #bandwidth()} 永远非 {@code null}。
    */
-  public void load() {
-    // 每轮加载先清空上一轮的回退说明：只反映「本次」重载的结果
-    noteFallback(null);
-    AntiXrayConfig loadedAntiXray = loadAntiXray();
-    BandwidthConfig loadedBandwidth = loadBandwidth();
-    WorldBlacklistConfig loadedBlacklist = loadBlacklist();
+  public synchronized void load() {
+    Loaded previous = loaded;
+    StringJoiner notes = new StringJoiner("；");
+    AntiXrayConfig loadedAntiXray = loadFile(ANTI_XRAY_FILE, AntiXrayConfig::from,
+        previous.antiXray(), antiXrayFallbackWarned, notes);
+    BandwidthConfig loadedBandwidth = loadFile(BANDWIDTH_FILE, BandwidthConfig::from,
+        previous.bandwidth(), bandwidthFallbackWarned, notes);
+    WorldBlacklistConfig loadedBlacklist = loadFile(BLACKLIST_FILE, WorldBlacklistConfig::from,
+        previous.blacklist(), blacklistFallbackWarned, notes);
+    Loaded next = new Loaded(loadedAntiXray, loadedBandwidth, loadedBlacklist,
+        notes.length() == 0 ? null : notes.toString());
 
-    // 世界黑名单另有「封包线程无锁读取」的静态入口（带宽模块与反矿透监听器都在封包热路径上查它），
-    // 它与下面的 holder 无法合并成一次原子写：封包线程会先用世界名查 holder、再查静态名单，两次读之间
-    // 仍可能跨代。因此把静态名单的发布放在 holder 写<b>之前</b>——落在窗口里的封包看到的是
-    // 「新名单 + 旧配置」，而旧配置本身就该被这次重载替换掉，不会出现「新配置按旧名单放行/拦截」
-    // 这种更难解释的组合；下一次封包即自愈（匹配是幂等纯函数，无副作用）。
-    WorldBlacklistConfig.publish(loadedBlacklist);
-    // 成对发布：一次 volatile 写替换整个 holder —— holder 内的三份配置必然同代。
-    this.loaded = new Loaded(loadedAntiXray, loadedBandwidth, loadedBlacklist);
+    // 封包线程还会独立读取静态名单。先更新名单，保证读到新配置后再查名单时不会读到旧名单。
+    WorldBlacklistConfig.publish(next.blacklist());
+    loaded = next;
 
     // 常规加载结果一律 FINE（默认不可见）：开服日志只保留插件的「已启用」一行。
     // 需要核对各项生效值时看 /mikuxraynet status 或 dump；解析失败仍会打 WARNING（下方 warnFallbackOnce）。
@@ -152,81 +141,26 @@ public final class MikuConfig {
   /**
    * 最近一次 {@link #load()} 中发生的「解析失败后回退」说明（{@code null} = 所有文件都正常解析）。
    *
-   * <p>供重载回显使用：解析失败时会保留上一份配置（见 {@link #loadAntiXray()}），此时若仍只打
+   * <p>供重载回显使用。解析失败且沿用旧值时若仍只打
    * 「指纹未变化 + 已热生效」，管理员会误以为刚修改的文件已生效，实际改动被整份忽略。
    */
   public String fallbackNote() {
-    return fallbackNote;
+    return loaded.fallbackNote();
   }
 
   /**
-   * 读取并解析世界黑名单配置；失败语义同 {@link #loadAntiXray()}（保留上一份 / 回落空名单）。
-   *
-   * <p>空名单 = 所有世界都启用——这是默认行为，因此首次加载即失败时回落空名单是安全的。
+   * 每个文件独立回退。首次加载时反矿透和带宽用空配置解析内置默认值，黑名单已有空名单兜底。
+   * 日志每个文件只告警一次，重载回显则每次按读取顺序收集本轮所有失败。
    */
-  private WorldBlacklistConfig loadBlacklist() {
+  private <T> T loadFile(String fileName, Function<YamlConfiguration, T> parser, T previous,
+      AtomicBoolean warned, StringJoiner notes) {
     try {
-      return WorldBlacklistConfig.from(read(BLACKLIST_FILE));
+      return parser.apply(read(fileName));
     } catch (Throwable throwable) {
-      // blacklist 分量恒非 null（loaded 初始化与每次 load 都写入非 null），直接保留上一份。
-      WorldBlacklistConfig previous = this.loaded.blacklist();
-      warnFallbackOnce(blacklistFallbackWarned, BLACKLIST_FILE, "已保留上一份配置", throwable);
-      noteFallback(BLACKLIST_FILE + " 解析失败，已保留上一份配置");
-      return previous;
-    }
-  }
-
-  /**
-   * 累积一条「本次重载使用了回退值」说明。
-   *
-   * <p>多份配置文件可能同时解析失败（例如 antixray.yml 与 blacklist.yml 一起写坏）；只保留最后一条
-   * 会让管理员以为先失败的那份已生效。拼接后由 {@code configurationFallbackNote()} 一并回显。
-   */
-  private void noteFallback(String note) {
-    if (note == null) {
-      // 每轮 load() 首要动作是复位：只反映「本次」重载，不能把上一轮的失败说明不断拼接下去
-      this.fallbackNote = null;
-      return;
-    }
-    this.fallbackNote = this.fallbackNote == null ? note : this.fallbackNote + "；" + note;
-  }
-
-  /**
-   * 读取并解析反矿透配置，任何 {@code Throwable}（含解析期间抛出的 {@code Error}）都不冒泡。
-   *
-   * <p>失败语义：已有上一份有效配置则原样保留；首次加载即失败则回落到「全部键缺失」的内置默认
-   * （{@link AntiXrayConfig#from} 传一个空 {@link YamlConfiguration}），绝不返回 {@code null}。
-   */
-  private AntiXrayConfig loadAntiXray() {
-    try {
-      return AntiXrayConfig.from(read(ANTI_XRAY_FILE));
-    } catch (Throwable throwable) {
-      AntiXrayConfig previous = this.loaded.antiXray();
-      if (previous != null) {
-        warnFallbackOnce(antiXrayFallbackWarned, ANTI_XRAY_FILE, "已保留上一份配置", throwable);
-        noteFallback(ANTI_XRAY_FILE + " 解析失败，已保留上一份配置");
-        return previous;
-      }
-      warnFallbackOnce(antiXrayFallbackWarned, ANTI_XRAY_FILE, "已改用内置默认配置", throwable);
-      noteFallback(ANTI_XRAY_FILE + " 解析失败，已改用内置默认配置");
-      return AntiXrayConfig.from(new YamlConfiguration());
-    }
-  }
-
-  /** 读取并解析带宽配置；失败语义同 {@link #loadAntiXray()}。 */
-  private BandwidthConfig loadBandwidth() {
-    try {
-      return BandwidthConfig.from(read(BANDWIDTH_FILE));
-    } catch (Throwable throwable) {
-      BandwidthConfig previous = this.loaded.bandwidth();
-      if (previous != null) {
-        warnFallbackOnce(bandwidthFallbackWarned, BANDWIDTH_FILE, "已保留上一份配置", throwable);
-        noteFallback(BANDWIDTH_FILE + " 解析失败，已保留上一份配置");
-        return previous;
-      }
-      warnFallbackOnce(bandwidthFallbackWarned, BANDWIDTH_FILE, "已改用内置默认配置", throwable);
-      noteFallback(BANDWIDTH_FILE + " 解析失败，已改用内置默认配置");
-      return BandwidthConfig.from(new YamlConfiguration());
+      String detail = previous == null ? "已改用内置默认配置" : "已保留上一份配置";
+      warnFallbackOnce(warned, fileName, detail, throwable);
+      notes.add(fileName + " 解析失败，" + detail);
+      return previous == null ? parser.apply(new YamlConfiguration()) : previous;
     }
   }
 

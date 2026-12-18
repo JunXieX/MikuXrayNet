@@ -8,10 +8,12 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.lang.reflect.Field;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Map;
 import java.util.Random;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.logging.Logger;
@@ -176,6 +178,97 @@ class DiskCacheChannelFailureTest {
           "磁盘线程恢复后的落盘不得再产生任何错误：说明通道没有被超时打断");
       assertTrue(region.channelOpen(),
           "读超时不得打断磁盘线程：FileChannel 被中断即永久关闭，之后每次落盘都会失败");
+    }
+  }
+
+  @Test
+  void unloadDuringCompactionReturnsTheHandleEvenAtQueueCapacity(@TempDir Path dir)
+      throws Exception {
+    verifyCompactionHandoff(dir, false);
+  }
+
+  @Test
+  void closeWaitsForOutstandingCompactionWithoutBlockingTheDiskThread(@TempDir Path dir)
+      throws Exception {
+    verifyCompactionHandoff(dir, true);
+  }
+
+  private static void verifyCompactionHandoff(Path dir, boolean closing) throws Exception {
+    var config = new AntiXrayConfig.DiskCache(true, 8, 16, 600, 2, 600, 3600, 1, 1,
+        false, AntiXrayConfig.DEFAULT_ZSTD_DOWNLOAD_URL, 10, "");
+    Path path = Files.createDirectories(dir.resolve(WORLD)).resolve("r.0.0.b_linear");
+    try (RegionFile writer = RegionFile.open(path, 2)) {
+      var expired = new BufferedLinearV3Format.Entry(0L, 1L, 1, payload(512, 1));
+      writer.put(0, expired);
+      writer.flushDirty();
+      writer.put(0, expired); // 留下一份与活记录同样大的垃圾，达到压缩阈值。
+    }
+    try (DiskCacheStore cache = new DiskCacheStore(dir, config, LOGGER, 10_000L, 30L)) {
+      assertNull(cache.get(WORLD, 1, 0, 1)); // 只打开句柄，留给压缩清理槽 0。
+      assertEquals(1, cache.entries());
+      RegionFile region = firstOpenRegionFile(cache);
+      var disk = diskThreadExecutor(cache);
+      Field field = DiskCacheStore.class.getDeclaredField("compactionExecutor");
+      field.setAccessible(true);
+      var compactor = (ExecutorService) field.get(cache);
+      var releaseCompact = new CountDownLatch(1);
+      var releaseDisk = new CountDownLatch(1);
+      try {
+        compactor.submit(() -> {
+          releaseCompact.await();
+          return null;
+        });
+        var maintenance = DiskCacheStore.class.getDeclaredMethod("maintenance");
+        maintenance.setAccessible(true);
+        disk.submit(() -> maintenance.invoke(cache)).get(5, TimeUnit.SECONDS);
+        long start = System.nanoTime();
+        while (!region.isCompacting() && System.nanoTime() - start < TimeUnit.SECONDS.toNanos(5)) {
+          Thread.sleep(5L);
+        }
+        assertTrue(region.isCompacting());
+        // 独占置位早于提交，先等 startCompact 完整返回，确保后面的屏障排在压缩之后。
+        disk.submit(() -> {}).get(5, TimeUnit.SECONDS);
+        if (closing) {
+          disk.submit(cache::close).get(5, TimeUnit.SECONDS);
+          disk.submit(() -> {}).get(5, TimeUnit.SECONDS);
+          assertFalse(cache.usable());
+          assertTrue(compactor.isShutdown());
+          assertFalse(disk.isShutdown(), "还要接收归还文件的回调");
+          assertTrue(region.channelOpen());
+        } else {
+          disk.submit(() -> {
+            releaseDisk.await();
+            return null;
+          });
+          cache.put("other", 0, 0, 1, payload(128, 2)); // 占满唯一的普通队列额度。
+          cache.invalidateWorld(WORLD);
+          assertEquals(1L, cache.stats().errors.sum(), "仅调用方等待超时，卸载任务仍应保留");
+          assertTrue(region.channelOpen(), "压缩仍独占通道时不能关句柄");
+          releaseCompact.countDown();
+          compactor.submit(() -> {}).get(10, TimeUnit.SECONDS);
+          assertTrue(region.isCompacting(), "磁盘线程尚未收到结果，其他操作仍须避让");
+        }
+      } finally {
+        releaseCompact.countDown();
+        releaseDisk.countDown();
+      }
+      if (closing) {
+        assertTrue(disk.awaitTermination(10, TimeUnit.SECONDS));
+      } else {
+        disk.submit(() -> {}).get(10, TimeUnit.SECONDS);
+      }
+      assertFalse(region.isCompacting());
+      assertFalse(region.channelOpen(), "卸载请求必须在压缩归还后完成");
+      assertEquals(1L, cache.stats().expiredRemoved.sum());
+      assertEquals(0L, cache.stats().rejectedByBacklog.sum());
+      if (closing) {
+        assertEquals(0, cache.openRegionFiles());
+        assertEquals(0, cache.entries());
+      } else {
+        assertEquals(1, cache.openRegionFiles());
+        assertEquals(1, cache.entries(), "其他世界的额度不得被重复扣除");
+        assertArrayEquals(payload(128, 2), cache.get("other", 0, 0, 1));
+      }
     }
   }
 

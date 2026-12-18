@@ -3,6 +3,8 @@ package net.mikumc.mikuxraynet.bandwidth;
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import org.bukkit.entity.EntityType;
 import org.junit.jupiter.api.Test;
@@ -49,5 +51,19 @@ class EntityPacketFilterKeylessTypeTest {
     } catch (RuntimeException keyless) {
       return null;
     }
+  }
+
+  @Test
+  void lateRemovalInSourceWorldKeepsTheDestinationExemption() {
+    var index = new EntityPacketFilter.WhitelistIndex();
+    index.ensureEntries("world").add(17);
+    index.ensureEntries("world_nether").add(17);
+    index.remove("world", 17);
+    assertFalse(index.contains("world", 17));
+    assertTrue(index.contains("world_nether", 17));
+    index.unload("world_nether");
+    assertFalse(index.contains("world_nether", 17));
+    index.remove("world_nether", 17);
+    assertNull(index.entries("world_nether"), "移除和查询都不会重建已卸载的表");
   }
 }

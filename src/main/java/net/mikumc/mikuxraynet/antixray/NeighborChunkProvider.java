@@ -574,8 +574,9 @@ public final class NeighborChunkProvider {
    */
   private static int topRelativeY(int baseY, int height, int x, int z, ColumnTopQuery columnTop) {
     try {
-      int top = columnTop.topNonAirY(x, z) - baseY;
-      return top >= height - 1 ? height - 1 : Math.max(top, -1);
+      // 无上限哨兵减去负世界底高时可能溢出 int，把整列误判为空气。
+      long top = (long) columnTop.topNonAirY(x, z) - baseY;
+      return (int) Math.min(height - 1L, Math.max(top, -1L));
     } catch (Throwable throwable) {
       return height - 1;
     }

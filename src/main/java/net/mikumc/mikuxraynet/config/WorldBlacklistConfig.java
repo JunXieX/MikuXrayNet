@@ -1,9 +1,8 @@
 package net.mikumc.mikuxraynet.config;
 
-import java.util.ArrayList;
+import java.util.Collection;
+import java.util.LinkedHashSet;
 import java.util.List;
-import java.util.concurrent.ConcurrentHashMap;
-import java.util.regex.Pattern;
 import org.bukkit.configuration.ConfigurationSection;
 
 /**
@@ -13,21 +12,10 @@ import org.bukkit.configuration.ConfigurationSection;
  * 这类地图既不想伪装、也不想省带宽」是同一件事，因此抽出为一份对两个模块都生效的共享配置。
  *
  * <p><b>匹配语义</b>：世界名支持精确匹配（{@code spawn}）与通配（{@code dungeon_*}，{@code *} 匹配任意
- * 字符序列、可为空）；大小写敏感；任一命中即生效。精确名与通配在构造期拆分并预编译正则，热路径只做
- * 短线性扫描，绝不逐包编译正则。
+ * 字符序列、可为空），大小写敏感。{@link WorldGlobs} 和逐世界覆盖使用相同规则，任一命中即生效。
  *
- * <p><b>线程模型（与 {@link net.mikumc.mikuxraynet.util.BypassRegistry} 同一套）</b>：本类既承载不可变
- * 匹配逻辑，又持有「当前活动实例」的静态引用，供<b>封包线程</b>（netty）无锁查询。写方是插件加载 / 热重载
- * 线程（{@link #publish(WorldBlacklistConfig)} 一次 volatile 写），读方是任意线程——读侧只做字符串比较
- * 与正则匹配，<b>不触碰任何 Bukkit API</b>，因此在封包热路径上安全。
- *
- * <p><b>按世界名的结果缓存</b>：名单非空时，每个封包入口都要查一次本类（实体包 / 方块变更包 / 区块包…），
- * 而带通配的名单每次查询都会 {@code Pattern.matcher(...)} 新建一个 Matcher 并跑一次正则——在 netty 线程上
- * 属可避免的每包开销。因此 {@link #isBlacklisted(String)} 把「世界名 → 是否豁免」的结果缓存进
- * {@link ConcurrentHashMap}（世界数量天然有限，另设上界整体清空兜底）。缓存是<b>实例字段</b>，随
- * {@link #publish} 换新实例一起重建，所以热重载后立即失效，不存在「旧名单结果残留」。
- * 并发语义与 {@code AntiXrayConfig#overrideEnabledCache} 相同：同一世界名被并发首次查询时可能多算一次，
- * 但结果相同、无副作用。
+ * <p>封包线程通过 {@link #isBlacklistedNow} 无锁读取活动实例。每次重载由 {@link #publish}
+ * 替换完整名单和匹配索引，旧名单的通配缓存随旧实例失效。读侧不触碰 Bukkit API。
  *
  * <p>未加载（或停用）时静态实例为空名单：{@link #isBlacklistedNow(String)} 恒返回 false，即「所有世界
  * 照常生效」，与既有默认行为一致（fail-open）。
@@ -39,41 +27,11 @@ public final class WorldBlacklistConfig {
 
   /** 原始模式（声明序）；空列表 = 未配置。供启动日志与诊断回显。 */
   private final List<String> patterns;
-  /** 精确世界名（启动期拆分，热路径短线性扫描）。 */
-  private final List<String> exact;
-  /** 通配匹配器（启动期预编译，热路径不做正则编译）。 */
-  private final List<Pattern> globs;
+  private final WorldGlobs index;
 
-  /**
-   * 匹配结果缓存的上界（条目数）：世界数量天然有限（几十个量级），设上限只为拦住「异常输入 / 插件动态
-   * 构造世界名」这类失控来源。超限时整体清空（与 {@code AntiXrayConfig} 的 override 缓存同一套做法），
-   * 只让下一次多算一遍，不影响正确性。
-   */
-  private static final int RESULT_CACHE_MAX = 4096;
-
-  /**
-   * 世界名 → 是否命中本名单（封包热路径的结果缓存）。
-   *
-   * <p>构造后本实例的 {@link #patterns} 不可变，因此单实例内缓存永不过期；名单变化走 {@link #publish}
-   * 换新实例，缓存随之重建。{@link ConcurrentHashMap} 保证封包线程无锁读，最坏情况是同一世界名被并发
-   * 首查时多算一次（结果相同）。
-   */
-  private final ConcurrentHashMap<String, Boolean> resultCache = new ConcurrentHashMap<>();
-
-  private WorldBlacklistConfig(List<String> patterns) {
+  private WorldBlacklistConfig(Collection<String> patterns) {
     this.patterns = List.copyOf(patterns);
-    List<String> exactNames = new ArrayList<>(this.patterns.size());
-    List<Pattern> globPatterns = new ArrayList<>(this.patterns.size());
-    for (String pattern : this.patterns) {
-      Pattern glob = WorldGlobs.compile(pattern);
-      if (glob == null) {
-        exactNames.add(pattern);
-      } else {
-        globPatterns.add(glob);
-      }
-    }
-    this.exact = List.copyOf(exactNames);
-    this.globs = List.copyOf(globPatterns);
+    this.index = WorldGlobs.index(this.patterns, pattern -> pattern, WorldGlobs::compile);
   }
 
   /** 解析 {@code world-blacklist} 段（缺段 = 空名单）。 */
@@ -89,16 +47,15 @@ public final class WorldBlacklistConfig {
     if (raw == null || raw.isEmpty()) {
       return new WorldBlacklistConfig(List.of());
     }
-    List<String> normalized = new ArrayList<>(raw.size());
+    LinkedHashSet<String> normalized = new LinkedHashSet<>();
     for (String entry : raw) {
       if (entry == null) {
         continue;
       }
       String pattern = entry.trim();
-      if (pattern.isEmpty() || normalized.contains(pattern)) {
-        continue;
+      if (!pattern.isEmpty()) {
+        normalized.add(pattern);
       }
-      normalized.add(pattern);
     }
     return new WorldBlacklistConfig(normalized);
   }
@@ -129,43 +86,9 @@ public final class WorldBlacklistConfig {
     return active.isBlacklisted(worldName);
   }
 
-  /**
-   * 某世界是否命中本名单（匹配逻辑纯函数；结果按世界名缓存，见 {@link #resultCache}）。
-   *
-   * <p>空名单直接早退（封包热路径的零开销形态）；非空时命中缓存的路径只做一次 CHM 读，
-   * 不再产生 Matcher 分配与正则执行。
-   *
-   * @return true 表示该世界不使用任何反矿透与带宽优化功能
-   */
+  /** 该世界是否同时豁免反矿透和带宽优化。 */
   public boolean isBlacklisted(String worldName) {
-    if (worldName == null || patterns.isEmpty()) {
-      return false;
-    }
-    Boolean cached = resultCache.get(worldName);
-    if (cached != null) {
-      return cached;
-    }
-    boolean blacklisted = computeBlacklisted(worldName);
-    if (resultCache.size() >= RESULT_CACHE_MAX) {
-      resultCache.clear();
-    }
-    resultCache.put(worldName, blacklisted);
-    return blacklisted;
-  }
-
-  /** 实际匹配（精确名整串相等优先，其次逐个通配）；只在 {@link #isBlacklisted} 缓存未命中时调用。 */
-  private boolean computeBlacklisted(String worldName) {
-    for (int i = 0; i < exact.size(); i++) {
-      if (exact.get(i).equals(worldName)) {
-        return true;
-      }
-    }
-    for (int i = 0; i < globs.size(); i++) {
-      if (globs.get(i).matcher(worldName).matches()) {
-        return true;
-      }
-    }
-    return false;
+    return index.match(worldName) >= 0;
   }
 
   /** 是否为「无任何世界被豁免」（诊断与日志用）。 */

@@ -30,6 +30,7 @@ public class IndirectPalette implements Palette {
   private final int bitsPerValue;
   private final ChunkSection chunkSection;
 
+  private final int stateLimit;
   private final byte[] byValue;
   private final int[] byId;
 
@@ -41,39 +42,27 @@ public class IndirectPalette implements Palette {
 
     // byValue 由 scratch 复用、内容未初始化：不做整表 memset，命中与否交由 byId 反查校验（见类注释）
     // 容量必须覆盖自定义方块状态 id（见 RegistryAccessor#paletteCapacity）
-    this.byValue = chunkSection.scratch().bytes(chunkSection.registryAccessor().paletteCapacity());
+    // 复用的数组可能来自容量更大的注册表，只有当前注册表能界定合法状态。
+    this.stateLimit = chunkSection.registryAccessor().paletteCapacity();
+    this.byValue = chunkSection.scratch().bytes(stateLimit);
     this.byId = new int[1 << bitsPerValue];
   }
 
   @Override
   public int idFor(int value) {
-    // 入参必须是合法状态 id：byValue 的长度就是调色板容量，越界会在 (byte) 转换后命中别人的槽位，
-    // 表现为「写进去的方块变成另一个方块」。越界只可能来自编程错误/损坏输入，显式拒绝而不是静默。
-    if (value < 0 || value >= this.byValue.length) {
-      throw new IllegalArgumentException("状态 id 越界：" + value + "（容量 " + this.byValue.length + "）");
+    if (value < 0 || value >= stateLimit) {
+      throw new IllegalArgumentException("状态 id 越界：" + value + "（容量 " + stateLimit + "）");
     }
-    int id = this.byValue[value] & 0xFF;
-    // byValue 复用、可能残留上一轮的登记：只有 id 落在已登记区间且反向表自洽才算命中（见类注释）。
-    // 不能用 0xFF 排除 id=255——那正是 8 位调色板的合法第 256 项。
-    boolean registered = id < this.size && this.byId[id] == value;
-    if (!registered) {
-      id = this.size++;
-
-      if (id < this.byId.length) {
-        this.byValue[value] = (byte) id;
-        this.byId[id] = value;
-      } else {
-        // size 已在上面的 size++ 里推进（grow 依赖这个前提，不能改顺序）；因此 grow 失败必须回滚，
-        // 否则调色板会留下一个「已计数但未登记」的空洞，后续 valueFor 读到 0、idFor 永远越界。
-        try {
-          id = this.chunkSection.grow(this.bitsPerValue + 1, value);
-        } catch (RuntimeException growFailure) {
-          this.size--;
-          throw growFailure;
-        }
-      }
+    int id = byValue[value] & 0xFF;
+    if (id < size && byId[id] == value) {
+      return id;
     }
-    return id;
+    if (size == byId.length) {
+      return chunkSection.grow(bitsPerValue + 1, value);
+    }
+    byValue[value] = (byte) size;
+    byId[size] = value;
+    return size++;
   }
 
   @Override
@@ -96,9 +85,9 @@ public class IndirectPalette implements Palette {
     }
     for (int id = 0; id < size; id++) {
       int value = ByteBufUtil.readVarInt(buffer);
-      if (value < 0 || value >= this.byValue.length) {
+      if (value < 0 || value >= stateLimit) {
         throw new IndexOutOfBoundsException(
-            "block state id out of range: " + value + " (registry " + this.byValue.length + ")");
+            "block state id out of range: " + value + " (registry " + stateLimit + ")");
       }
       // 同一调色板里不允许重复的方块状态值：合法数据由写入端按「首次出现顺序」去重，重复即数据损坏。
       // 若不在此拦截，后写入的 id 会覆盖 byValue 反查记录，使同一方块状态对应两个索引——后续
@@ -160,7 +149,7 @@ public class IndirectPalette implements Palette {
 
   @Override
   public boolean contains(int value) {
-    if (value < 0 || value >= this.byValue.length) {
+    if (value < 0 || value >= stateLimit) {
       return false;
     }
     // 与 idFor 同一套反查校验：byValue 可能残留上一轮的登记，必须由 byId 确认自洽。

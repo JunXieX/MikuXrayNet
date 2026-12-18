@@ -1,16 +1,25 @@
 package net.mikumc.mikuxraynet.config;
 
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.lang.reflect.InvocationHandler;
 import java.lang.reflect.Method;
 import java.lang.reflect.Proxy;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Objects;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.logging.Logger;
 import org.bukkit.plugin.Plugin;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -64,6 +73,8 @@ class MikuConfigTest {
     assertSame(firstAntiXray, config.antiXray(), "反矿透解析失败必须保留上一份有效配置");
     assertSame(firstBandwidth, config.bandwidth(), "带宽解析失败必须保留上一份有效配置");
     assertSame(firstBlacklist, config.blacklist(), "黑名单解析失败必须保留上一份有效配置");
+    assertEquals("antixray.yml 解析失败，已保留上一份配置；bandwidth.yml 解析失败，已保留上一份配置；"
+        + "blacklist.yml 解析失败，已保留上一份配置", config.fallbackNote());
   }
 
   /** 首次加载即失败：回落到内置默认，绝不为 null（否则后续按 loadedAntiXray 打摘要会 NPE）。 */
@@ -78,6 +89,56 @@ class MikuConfigTest {
     assertNotNull(config.antiXray(), "首次加载失败必须回落到内置默认（不能为 null）");
     assertNotNull(config.bandwidth(), "首次加载失败必须回落到内置默认（不能为 null）");
     assertNotNull(config.blacklist(), "首次加载失败必须回落到空白名单（不能为 null）");
+    assertEquals("antixray.yml 解析失败，已改用内置默认配置；bandwidth.yml 解析失败，已改用内置默认配置；"
+        + "blacklist.yml 解析失败，已保留上一份配置", config.fallbackNote());
+  }
+
+  @AfterEach
+  void resetBlacklist() {
+    WorldBlacklistConfig.publish(null);
+  }
+
+  @Test
+  void mixedReloadKeepsLastCompleteNoteUntilPublication(@TempDir Path dir) throws Exception {
+    write(dir, MikuConfig.ANTI_XRAY_FILE, "world-overrides:\n  'mine_*': {enabled: true}\n");
+    write(dir, MikuConfig.BANDWIDTH_FILE, "enabled: false\n");
+    write(dir, MikuConfig.BLACKLIST_FILE, "world-blacklist: ['mine_*']\n");
+    // 用文件读取回调观察重载窗口，断言放在 load() 外，避免被解析兜底捕获。
+    List<String> observed = new ArrayList<>();
+    AtomicReference<MikuConfig> loading = new AtomicReference<>();
+    MikuConfig config = new MikuConfig(plugin(dir, () -> observed.add(loading.get().fallbackNote())));
+    loading.set(config);
+    config.load();
+    assertNull(config.fallbackNote());
+    AntiXrayConfig original = config.antiXray();
+    assertEquals(0, original.matchOverride("mine_1"));
+    assertFalse(original.antiXrayAppliesTo("mine_1"));
+
+    write(dir, MikuConfig.ANTI_XRAY_FILE, "invalid: [\n");
+    write(dir, MikuConfig.BANDWIDTH_FILE, "invalid: [\n");
+    write(dir, MikuConfig.BLACKLIST_FILE, "world-blacklist: ['hub_*']\n");
+    observed.clear();
+    config.load();
+    assertFalse(observed.isEmpty());
+    assertTrue(observed.stream().allMatch(Objects::isNull), "读取期间不能提前暴露部分失败说明");
+    String failures = "antixray.yml 解析失败，已保留上一份配置；bandwidth.yml 解析失败，已保留上一份配置";
+    assertEquals(failures, config.fallbackNote());
+    assertSame(original, config.antiXray());
+    assertFalse(config.bandwidth().enabled());
+    assertSame(config.blacklist(), WorldBlacklistConfig.current());
+    assertTrue(original.antiXrayAppliesTo("mine_1"), "已缓存的覆盖段也必须看到新黑名单");
+    assertFalse(original.antiXrayAppliesTo("hub_1"));
+
+    write(dir, MikuConfig.ANTI_XRAY_FILE, "world-overrides:\n  'mine_*': {enabled: false}\n");
+    write(dir, MikuConfig.BANDWIDTH_FILE, "enabled: true\n");
+    observed.clear();
+    config.load();
+    assertFalse(observed.isEmpty());
+    assertTrue(observed.stream().allMatch(failures::equals), "新一轮发布前应保留上一轮完整说明");
+    assertNull(config.fallbackNote());
+    assertTrue(config.bandwidth().enabled());
+    assertFalse(config.antiXray().antiXrayAppliesTo("mine_1"));
+    assertTrue(original.antiXrayAppliesTo("mine_1"), "旧实例的索引不随新配置变化");
   }
 
   private static void write(Path dir, String name, String content) throws Exception {
@@ -85,12 +146,19 @@ class MikuConfigTest {
   }
 
   private static Plugin plugin(Path dir) {
+    return plugin(dir, () -> {});
+  }
+
+  private static Plugin plugin(Path dir, Runnable onRead) {
     return (Plugin) Proxy.newProxyInstance(Plugin.class.getClassLoader(),
         new Class<?>[] {Plugin.class}, new InvocationHandler() {
           @Override
           public Object invoke(Object proxy, Method method, Object[] args) {
             return switch (method.getName()) {
-              case "getDataFolder" -> dir.toFile();
+              case "getDataFolder" -> {
+                onRead.run();
+                yield dir.toFile();
+              }
               case "getLogger" -> LOGGER;
               case "toString" -> "PluginStub";
               case "hashCode" -> System.identityHashCode(proxy);

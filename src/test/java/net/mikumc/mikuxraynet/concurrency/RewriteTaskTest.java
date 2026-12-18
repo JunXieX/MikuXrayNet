@@ -103,4 +103,16 @@ class RewriteTaskTest {
     assertTrue(attempted.get(), "放行动作必须被调用过");
     assertFalse(task.releaseOnTimeout(), "CAS 已消耗，迟到的兜底不得再放行一次");
   }
+
+  @Test
+  void writerKeepsExclusiveDeliveryUntilItFinishes() {
+    AtomicInteger calls = new AtomicInteger();
+    RewriteTask task = task(calls);
+    assertTrue(task.tryBeginWrite());
+    assertFalse(task.releaseOnTimeout());
+    assertEquals(0, calls.get());
+    task.signalOnce();
+    assertEquals(1, calls.get());
+    assertFalse(task.isOpen());
+  }
 }

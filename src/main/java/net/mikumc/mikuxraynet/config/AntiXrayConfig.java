@@ -9,7 +9,6 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.logging.Logger;
 import java.util.regex.Pattern;
@@ -249,6 +248,10 @@ public final class AntiXrayConfig {
    * 且参与配置指纹——重启后磁盘缓存也会随之失效。
    */
   public record Occlusion(Set<String> extraOccluding, Set<String> extraNonOccluding) {
+    public Occlusion {
+      extraOccluding = Collections.unmodifiableSet(new LinkedHashSet<>(extraOccluding));
+      extraNonOccluding = Collections.unmodifiableSet(new LinkedHashSet<>(extraNonOccluding));
+    }
   }
 
   /**
@@ -726,6 +729,14 @@ public final class AntiXrayConfig {
    * @param weights 伪装方块名 → 权重（名称已小写归一，权重已保证为正）
    */
   public record ReplacementBand(int minY, int maxY, Map<String, Integer> weights) {
+    public ReplacementBand {
+      weights = immutableWeights(weights);
+    }
+  }
+
+  /** 采样和指纹都依赖权重声明序，Map.copyOf 不保证迭代序。 */
+  private static Map<String, Integer> immutableWeights(Map<String, Integer> weights) {
+    return weights.isEmpty() ? Map.of() : Collections.unmodifiableMap(new LinkedHashMap<>(weights));
   }
 
   /**
@@ -749,6 +760,12 @@ public final class AntiXrayConfig {
       List<String> hideBlocks, Map<String, Integer> replacementWeights,
       List<ReplacementBand> replacementBands, Integer minY, Integer maxY,
       ObfuscationMode mode, Boolean useBlockBelow) {
+    public WorldOverride {
+      // 缺省键沿用所属维度，不能与显式空清单合并。
+      hideBlocks = hideBlocks == null ? null : List.copyOf(hideBlocks);
+      replacementWeights = replacementWeights == null ? null : immutableWeights(replacementWeights);
+      replacementBands = replacementBands == null ? null : List.copyOf(replacementBands);
+    }
 
     /** 是否与某世界名精确相等（精确名优先级高于通配）。 */
     public boolean exactMatches(String worldName) {
@@ -779,6 +796,11 @@ public final class AntiXrayConfig {
   public record EffectiveObfuscation(List<String> hideBlocks, Map<String, Integer> replacementWeights,
       List<ReplacementBand> replacementBands, int minY, int maxY, ObfuscationMode mode,
       boolean useBlockBelow) {
+    public EffectiveObfuscation {
+      hideBlocks = List.copyOf(hideBlocks);
+      replacementWeights = immutableWeights(replacementWeights);
+      replacementBands = List.copyOf(replacementBands);
+    }
 
     /**
      * 参与<b>配置指纹</b>的稳定表示（绝不能用本记录自身的 {@code hashCode}）。
@@ -823,9 +845,6 @@ public final class AntiXrayConfig {
       return List.copyOf(result);
     }
   }
-
-  /** {@link #overrideEnabledCache} 的条目上限（与 {@code ObfuscationProcessor} 的世界档案缓存同一量级）。 */
-  private static final int OVERRIDE_ENABLED_CACHE_MAX = 4096;
 
   private final boolean enabled;
   /** 各维度生效视图（下标 = {@link Dimension#ordinal()}）。 */
@@ -874,14 +893,8 @@ public final class AntiXrayConfig {
   private final List<String> typeAdjustments;
   /** 是否有覆盖段显式写了 {@code enabled}；没有时 {@link #antiXrayAppliesTo} 走 O(1) 快路径，不做任何匹配。 */
   private final boolean hasEnabledOverride;
-  /**
-   * 世界名 → 覆盖段 enabled 的判定缓存（仅在 {@link #hasEnabledOverride} 为 true 时使用）。
-   *
-   * <p>封包入口按世界名查询，属于热路径；键是任意世界名，故按 {@link #OVERRIDE_ENABLED_CACHE_MAX}
-   * 整体清空而不做淘汰算法（与 {@code ObfuscationProcessor} 的覆盖档案缓存同一套做法）。
-   */
-  private final ConcurrentHashMap<String, OverrideEnabled> overrideEnabledCache =
-      new ConcurrentHashMap<>();
+  /** 名称匹配结果只依赖本次配置，维度开关与当前黑名单仍由调用时判定。 */
+  private final WorldGlobs overrideIndex;
 
   private AntiXrayConfig(boolean enabled, EffectiveObfuscation[] dimensionEffectives,
       boolean[] dimensionEnabled, boolean dimensionsMissing, boolean layerObfuscation,
@@ -913,6 +926,7 @@ public final class AntiXrayConfig {
     this.queueCapacity = queueCapacity;
     this.unresolvedTags = unresolvedTags == null ? Set.of() : Set.copyOf(unresolvedTags);
     this.worldOverrides = List.copyOf(worldOverrides);
+    this.overrideIndex = WorldGlobs.index(this.worldOverrides, WorldOverride::pattern, WorldOverride::glob);
     // 被安全下限抬升过的键（空 = 未抬升）；加载时由 warnIfConfigAdjusted 一次性提示
     this.floorAdjustments = floorAdjustments == null ? List.of() : List.copyOf(floorAdjustments);
     // 被安全上限回落过的键（空 = 未回落）；同样由 warnIfConfigAdjusted 一次性提示
@@ -984,13 +998,11 @@ public final class AntiXrayConfig {
           Integer.MAX_VALUE, base.mode(), base.useBlockBelow());
     }
     return new EffectiveObfuscation(
-        override.hideBlocks() == null ? base.hideBlocks() : List.copyOf(override.hideBlocks()),
-        override.replacementWeights() == null ? base.replacementWeights()
-            : Collections.unmodifiableMap(new LinkedHashMap<>(override.replacementWeights())),
-        override.replacementBands() == null ? base.replacementBands()
-            : List.copyOf(override.replacementBands()),
-        normalizeMin(override.minY() == null ? base.minY() : override.minY()),
-        normalizeMax(override.maxY() == null ? base.maxY() : override.maxY()),
+        override.hideBlocks() == null ? base.hideBlocks() : override.hideBlocks(),
+        override.replacementWeights() == null ? base.replacementWeights() : override.replacementWeights(),
+        override.replacementBands() == null ? base.replacementBands() : override.replacementBands(),
+        override.minY() == null ? base.minY() : override.minY(),
+        override.maxY() == null ? base.maxY() : override.maxY(),
         override.mode() == null ? base.mode() : override.mode(),
         override.useBlockBelow() == null ? base.useBlockBelow() : override.useBlockBelow());
   }
@@ -1003,16 +1015,6 @@ public final class AntiXrayConfig {
    */
   private boolean effectiveEnabled(WorldOverride override, Dimension dimension) {
     return override.enabled() == null ? dimensionEnabled[dimension.ordinal()] : override.enabled();
-  }
-
-  /** 高度下界归一：null（未配置）→ {@code Integer.MIN_VALUE}（不限制）。 */
-  private static int normalizeMin(Integer value) {
-    return value == null ? Integer.MIN_VALUE : value;
-  }
-
-  /** 高度上界归一：null（未配置）→ {@code Integer.MAX_VALUE}（不限制）。 */
-  private static int normalizeMax(Integer value) {
-    return value == null ? Integer.MAX_VALUE : value;
   }
 
   /** 某维度的内置默认生效视图。 */
@@ -1320,7 +1322,7 @@ public final class AntiXrayConfig {
         // 这种情况必须同样回落内置默认：一旦接受空清单，该维度会一个方块都不伪装（世界档案 targets
         // 为空 → active()=false），而插件因其它维度仍 active 而正常启动，管理员极难察觉。
         if (!expanded.isEmpty()) {
-          hideBlocks = List.copyOf(expanded);
+          hideBlocks = expanded;
         }
       }
     }
@@ -1524,7 +1526,7 @@ public final class AntiXrayConfig {
         }
       }
       if (!weights.isEmpty()) {
-        bands.add(new ReplacementBand(minY, maxY, Collections.unmodifiableMap(weights)));
+        bands.add(new ReplacementBand(minY, maxY, weights));
       }
     }
     return List.copyOf(bands);
@@ -1564,7 +1566,7 @@ public final class AntiXrayConfig {
           List<String> expanded = expandTags(raw, unknownTags);
           // 展开后为空 = 清单里全是识别不了的 tag(...)（误配置）。保持 null（回落维度值），
           // 绝不把误配置当成「该世界不伪装」——那会让该世界一个方块都不伪装且无从察觉。
-          hideBlocks = expanded.isEmpty() ? null : List.copyOf(expanded);
+          hideBlocks = expanded.isEmpty() ? null : expanded;
         }
       }
       Map<String, Integer> replacementWeights = null;
@@ -2125,37 +2127,7 @@ public final class AntiXrayConfig {
    * （最具体），同长取声明序靠前的。无匹配返回 {@code -1}（该世界用其维度的生效值）。
    */
   public int matchOverride(String worldName) {
-    if (worldName == null || worldOverrides.isEmpty()) {
-      return -1;
-    }
-    int best = -1;
-    int bestPatternLength = -1;
-    for (int i = 0; i < worldOverrides.size(); i++) {
-      WorldOverride override = worldOverrides.get(i);
-      if (override.exactMatches(worldName)) {
-        return i; // 精确名最高优先，命中即止
-      }
-      if (override.globMatches(worldName) && override.pattern().length() > bestPatternLength) {
-        best = i;
-        bestPatternLength = override.pattern().length();
-      }
-    }
-    return best;
-  }
-
-  /**
-   * 逐世界 {@code enabled} 覆盖的缓存值。
-   *
-   * <p>{@link ConcurrentHashMap} 不能存 null，而「没有匹配到覆盖段」与「匹配到了但没写 enabled」都表示
-   * 「沿用维度」，故用三态枚举把它们与显式的 true / false 区分开。
-   */
-  private enum OverrideEnabled {
-    /** 没有匹配到覆盖段，或匹配到的覆盖段没写 enabled（= 沿用所属维度）。 */
-    ABSENT,
-    /** 覆盖段显式启用。 */
-    ENABLED,
-    /** 覆盖段显式关闭。 */
-    DISABLED
+    return overrideIndex.match(worldName);
   }
 
   /**
@@ -2199,30 +2171,11 @@ public final class AntiXrayConfig {
    * 取某世界的覆盖开关：匹配到的覆盖段显式写了 {@code enabled} 时返回其值，否则返回 null
    * （= 沿用所属维度）。
    *
-   * <p>结果按世界名缓存。没有<b>任何</b>覆盖段写 enabled（默认配置）时直接返回 null，让
-   * {@link #antiXrayAppliesTo} 保持「总开关 + 黑名单」的 O(1) 快路径，不给每个区块封包增加
-   * 字符串/正则匹配；只有在确有 enabled 覆盖时，才为首次见到的世界名匹配一次并缓存。
+   * <p>未配置 enabled 覆盖时跳过名称匹配。只缓存覆盖段下标，未写 enabled 的段仍沿用调用方传入的维度。
    */
   private Boolean overrideEnabled(String worldName) {
-    if (!hasEnabledOverride || worldName == null) {
-      return null;
-    }
-    OverrideEnabled cached = overrideEnabledCache.get(worldName);
-    if (cached == null) {
-      int index = matchOverride(worldName);
-      Boolean value = index < 0 ? null : worldOverrides.get(index).enabled();
-      cached = value == null ? OverrideEnabled.ABSENT
-          : (value ? OverrideEnabled.ENABLED : OverrideEnabled.DISABLED);
-      // 上界保护：超限整体清空，只让下一次多匹配一遍字符串，不影响正确性
-      if (overrideEnabledCache.size() >= OVERRIDE_ENABLED_CACHE_MAX) {
-        overrideEnabledCache.clear();
-      }
-      overrideEnabledCache.put(worldName, cached);
-    }
-    if (cached == OverrideEnabled.ABSENT) {
-      return null;
-    }
-    return cached == OverrideEnabled.ENABLED;
+    int index = hasEnabledOverride ? matchOverride(worldName) : -1;
+    return index < 0 ? null : worldOverrides.get(index).enabled();
   }
 
   /** 是否对同一高度层统一使用同一种伪装方块。 */

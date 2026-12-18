@@ -10,6 +10,7 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
 import net.mikumc.mikuxraynet.bandwidth.BlockChangeBatch.Update;
@@ -614,5 +615,31 @@ class BlockChangeLateDeliveryTest {
       count++;
       from = at + token.length();
     }
+  }
+
+  @Test
+  void inflightBatchesRetainOnlyTheirOwnCoordinates() {
+    var registry = new BlockChangeMerger.LateWriteRegistry<String>();
+    UUID player = UUID.randomUUID();
+    WorldContext world = context("world", 23L);
+    var left = new BlockChangeMerger.Coord(0, Y, Z);
+    var right = new BlockChangeMerger.Coord(1, Y, Z);
+    var a = registry.begin(player, world, Set.of(left));
+    var b = registry.begin(player, world, Set.of(right));
+    List<Update<String>> direct = new ArrayList<>();
+    for (int i = 0; i < 4096; i++) {
+      direct.add(at(i, Y, Z, "AIR"));
+    }
+    registry.record(player, world, direct);
+    registry.record(player, world, List.of(at(0, Y, Z, "STONE")));
+    assertEquals(1, a.size());
+    assertEquals(1, b.size());
+    assertEquals("STONE", a.newest(left, 1L).data());
+    assertEquals("AIR", b.newest(right, 0L).data());
+    assertTrue(a.newest(right, 0L) == null);
+    assertTrue(b.newest(left, 0L) == null);
+    registry.finish(player, a);
+    registry.finish(player, b);
+    assertTrue(registry.isEmpty());
   }
 }

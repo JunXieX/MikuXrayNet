@@ -263,6 +263,24 @@ class NeighborChunkProviderTest {
     }
   }
 
+  @Test
+  void extremeColumnTopsAreClampedBeforeNarrowingToLocalY() {
+    OcclusionQuery band = (x, y, z) -> y == -63 || y == -33;
+    for (Side side : Side.values()) {
+      long[] full = NeighborChunkProvider.capturePlane(-64, HEIGHT, side, -4, 7, band, UNBOUNDED);
+      assertArrayEquals(referencePlane(-64, HEIGHT, side, -4, 7, band), full,
+          "无上限减去负底高不能回绕成空列，side=" + side);
+
+      AtomicInteger reads = new AtomicInteger();
+      long[] empty = NeighborChunkProvider.capturePlane(64, HEIGHT, side, -4, 7, (x, y, z) -> {
+        reads.incrementAndGet();
+        return true;
+      }, (x, z) -> Integer.MIN_VALUE);
+      assertEquals(0, reads.get(), "低于世界底部的列不得扫描");
+      assertArrayEquals(new long[NeighborEdges.planeLongCount(HEIGHT)], empty);
+    }
+  }
+
   /** 上界查询失败（Folia 跨区域等）退回全高度扫描：结果与旧行为一致，只损失优化。 */
   @Test
   void columnTopFailureFallsBackToFullHeight() {

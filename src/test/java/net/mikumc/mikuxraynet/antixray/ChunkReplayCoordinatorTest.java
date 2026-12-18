@@ -1,5 +1,6 @@
 package net.mikumc.mikuxraynet.antixray;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertSame;
@@ -7,6 +8,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.UUID;
 import org.junit.jupiter.api.Test;
@@ -15,6 +17,176 @@ class ChunkReplayCoordinatorTest {
 
   private static final UUID PLAYER = UUID.randomUUID();
   private static final String HANDLE = "player";
+
+  @Test
+  void changedCellsAreWithheldBeforeSendAndSurvivorsKeepTheirCoordinatesAndRevisions() {
+    Fixture fixture = new Fixture(1024);
+    var ticket = fixture.journal.open(PLAYER, "world", 0, 0);
+    fixture.journal.recordSection(PLAYER, "world", new int[] {1, 2, 3, 2, 2, 3, 3, 2, 3}, 3);
+    fixture.journal.record(PLAYER, "world", 4, 17, 3);
+    fixture.coordinator.written(HANDLE, PLAYER, ticket, fixture.journal.written(PLAYER, ticket));
+    fixture.runPlayer();
+    fixture.runRegion();
+    fixture.state = "new";
+    fixture.journal.record(PLAYER, "world", 1, 2, 3);
+    fixture.journal.record(PLAYER, "world", 3, 2, 3);
+    fixture.runPlayer();
+
+    assertEquals(List.of(List.of("state@2:2:3", "state@4:17:3")), fixture.sends);
+    assertArrayEquals(new int[] {2, 2, 3, 4, 17, 3}, fixture.sentCells.getFirst());
+    assertTrue(fixture.journal.isCurrent(PLAYER, ticket));
+    fixture.runAll();
+    assertEquals(2, fixture.sends.size());
+    assertEquals(List.of("new@1:2:3", "new@3:2:3"), fixture.sends.getLast());
+    assertArrayEquals(new int[] {1, 2, 3, 3, 2, 3}, fixture.sentCells.getLast());
+    assertFalse(fixture.journal.isCurrent(PLAYER, ticket));
+    assertTrue(fixture.refreshes.isEmpty());
+  }
+
+  @Test
+  void fullySupersededSampleSkipsSendAndChangeDuringNextSendStillNeedsReplay() {
+    Fixture fixture = new Fixture(1024);
+    var ticket = fixture.openReady(0, 0);
+    fixture.coordinator.written(HANDLE, PLAYER, ticket, fixture.lastWritten);
+    fixture.runPlayer();
+    fixture.runRegion();
+    fixture.journal.record(PLAYER, "world", 1, 2, 3);
+    fixture.runPlayer();
+    assertTrue(fixture.sends.isEmpty(), "整批已旧时既不能发旧状态，也不能发空包");
+    assertTrue(fixture.journal.hasPending(ticket));
+
+    fixture.state = "new";
+    fixture.runPlayer();
+    fixture.runRegion();
+    fixture.recordOnSend = true;
+    fixture.runPlayer();
+    assertTrue(fixture.journal.hasPending(ticket), "锁外发送期间的新写入必须保留");
+    fixture.state = "latest";
+    fixture.runAll();
+    assertEquals(List.of(List.of("new@1:2:3"), List.of("latest@1:2:3")), fixture.sends);
+    assertFalse(fixture.journal.isCurrent(PLAYER, ticket));
+  }
+
+  @Test
+  void returningToSameWorldInNewSessionInvalidatesCapturedStates() {
+    Fixture fixture = new Fixture(1024);
+    var ticket = fixture.journal.open(PLAYER, "world", 0, 0, 1L);
+    fixture.journal.record(PLAYER, "world", 1, 2, 3);
+    fixture.coordinator.written(HANDLE, PLAYER, ticket, fixture.journal.written(PLAYER, ticket));
+    fixture.runPlayer();
+    fixture.runRegion();
+    fixture.sessionId = 2L; // 世界名和实例都相同，仅代次变化。
+    fixture.runAll();
+    assertTrue(fixture.sends.isEmpty());
+    assertTrue(fixture.refreshes.isEmpty());
+    assertTrue(fixture.gaps.isEmpty());
+    assertFalse(fixture.journal.isCurrent(PLAYER, ticket));
+  }
+
+  @Test
+  void oldPlayerRetirementCannotClearRejoinedPlayersJournal() {
+    Fixture fixture = new Fixture(1024);
+    var old = fixture.openReady(0, 0);
+    fixture.coordinator.written(HANDLE, PLAYER, old, fixture.lastWritten);
+    fixture.journal.clear(PLAYER);
+    fixture.sessionId = 2L;
+    var current = fixture.journal.open(PLAYER, "world", 1, 0, 2L);
+    fixture.journal.record(PLAYER, "world", 17, 2, 3);
+    fixture.coordinator.written(HANDLE, PLAYER, current, fixture.journal.written(PLAYER, current));
+    fixture.retireNextPlayer();
+    assertTrue(fixture.journal.isCurrent(PLAYER, current));
+    fixture.runAll();
+    assertEquals(List.of(List.of("state@17:2:3")), fixture.sends);
+  }
+
+  @Test
+  void successfulRefreshWithoutImmediateReplacementReplaysOnlyPostBarrierChanges() {
+    Fixture fixture = new Fixture(1024);
+    var ticket = fixture.openReady(0, 0);
+    fixture.failNextPlayer = true;
+    fixture.recordOnRefresh = true;
+    fixture.coordinator.written(HANDLE, PLAYER, ticket, fixture.lastWritten);
+    fixture.runRegion();
+    assertTrue(fixture.journal.isCurrent(PLAYER, ticket));
+    fixture.runAll();
+    assertEquals(List.of("world:0:0"), fixture.refreshes);
+    assertEquals(List.of(List.of("state@2:3:4")), fixture.sends);
+    assertFalse(fixture.journal.isCurrent(PLAYER, ticket));
+  }
+
+  @Test
+  void newTruncationDuringRefreshWithoutReplacementRequiresOneMoreRefresh() {
+    Fixture fixture = new Fixture(0);
+    var ticket = fixture.openReady(0, 0);
+    fixture.recordOnRefresh = true;
+    fixture.coordinator.written(HANDLE, PLAYER, ticket, fixture.lastWritten);
+    fixture.runAll();
+    assertEquals(List.of("world:0:0", "world:0:0"), fixture.refreshes);
+    assertFalse(fixture.journal.isCurrent(PLAYER, ticket));
+    assertTrue(fixture.gaps.isEmpty());
+  }
+
+  @Test
+  void rejectedPlayerRoundWaitsForAllRefreshesBeforeRescheduling() {
+    Fixture fixture = new Fixture(1024);
+    var first = fixture.openReady(0, 0);
+    var firstWritten = fixture.lastWritten;
+    fixture.openReady(1, 0);
+    fixture.failNextPlayer = true;
+    fixture.coordinator.written(HANDLE, PLAYER, first, firstWritten);
+    fixture.runRegion();
+    assertTrue(fixture.players.isEmpty(), "第二列仍在刷新时不得并发启动取样");
+    fixture.runAll();
+    assertEquals(2, fixture.refreshes.size());
+    assertEquals(List.of(0L), fixture.playerDelays);
+    assertTrue(fixture.sends.isEmpty());
+  }
+
+  @Test
+  void busyRefreshYieldsBeforeRetryingRejectedPlayerScheduling() {
+    Fixture fixture = new Fixture(0);
+    var ticket = fixture.openReady(0, 0);
+    fixture.coordinator.evicted(PLAYER, ticket.column);
+    fixture.failNextPlayer = true;
+    fixture.coordinator.written(HANDLE, PLAYER, ticket, fixture.lastWritten);
+    assertTrue(fixture.playerDelays.isEmpty(), "同列占用时不得在当前调用栈内反复调度玩家");
+    assertEquals(1, fixture.regions.size());
+    fixture.runAll();
+    assertEquals(List.of(0L), fixture.playerDelays);
+    assertFalse(fixture.journal.isCurrent(PLAYER, ticket));
+    assertTrue(fixture.gaps.isEmpty());
+  }
+
+  @Test
+  void rejectedBusyRefreshWaitUsesExistingBackoff() {
+    Fixture fixture = new Fixture(0);
+    var ticket = fixture.openReady(0, 0);
+    fixture.coordinator.evicted(PLAYER, ticket.column);
+    fixture.failNextGlobal = true;
+    fixture.coordinator.written(HANDLE, PLAYER, ticket, fixture.lastWritten);
+    assertEquals(List.of(5L), fixture.playerDelays);
+    fixture.runAll();
+    assertFalse(fixture.journal.isCurrent(PLAYER, ticket));
+    assertTrue(fixture.gaps.isEmpty());
+  }
+
+  @Test
+  void chunkLoadedFailuresInBothRefreshPathsReleaseOrRetryTheirSlot() {
+    Fixture fixture = new Fixture(0);
+    var ticket = fixture.openReady(0, 0);
+    fixture.failNextLoadCheck = true;
+    fixture.coordinator.written(HANDLE, PLAYER, ticket, fixture.lastWritten);
+    fixture.runAll();
+    assertFalse(fixture.journal.isCurrent(PLAYER, ticket));
+    assertEquals(List.of(5L), fixture.playerDelays);
+    assertEquals(List.of("world:0:0"), fixture.refreshes);
+
+    fixture.failNextLoadCheck = true;
+    fixture.coordinator.evicted(PLAYER, ticket.column);
+    fixture.runAll();
+    assertEquals(2, fixture.refreshes.size());
+    assertTrue(fixture.gaps.isEmpty());
+  }
 
   @Test
   void acceptedThenDroppedCaptureTimesOutAndLateCallbackIsInert() {
@@ -572,6 +744,7 @@ class ChunkReplayCoordinatorTest {
     private final ArrayDeque<Task> droppedRegions = new ArrayDeque<>();
     private final List<String> regionReads = new ArrayList<>();
     private final List<List<String>> sends = new ArrayList<>();
+    private final List<int[]> sentCells = new ArrayList<>();
     private final List<String> refreshes = new ArrayList<>();
     private final List<Long> playerDelays = new ArrayList<>();
     private final List<String> gaps = new ArrayList<>();
@@ -590,6 +763,8 @@ class ChunkReplayCoordinatorTest {
     private long sessionId = 1L;
     private boolean openOnRefresh;
     private boolean recordOnRefresh;
+    private boolean recordOnSend;
+    private boolean failNextLoadCheck;
     private ChunkChangeJournal.Ticket refreshOpened;
     private String state = "state";
     private String sessionWorld = "world";
@@ -733,6 +908,10 @@ class ChunkReplayCoordinatorTest {
     @Override
     public boolean chunkLoaded(String world, ChunkChangeJournal.Column column) {
       require(Kind.REGION);
+      if (failNextLoadCheck) {
+        failNextLoadCheck = false;
+        throw new IllegalStateException("区域加载状态暂时不可读");
+      }
       return chunkLoaded;
     }
 
@@ -749,6 +928,11 @@ class ChunkReplayCoordinatorTest {
         List<String> states) {
       require(Kind.PLAYER);
       sends.add(List.copyOf(states));
+      sentCells.add(Arrays.copyOf(cells, count * 3));
+      if (recordOnSend) {
+        recordOnSend = false;
+        journal.record(PLAYER, column.world(), cells[0], cells[1], cells[2]);
+      }
     }
 
     @Override

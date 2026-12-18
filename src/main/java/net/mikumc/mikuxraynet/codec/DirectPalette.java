@@ -28,6 +28,9 @@ public class DirectPalette implements Palette {
 
   @Override
   public int idFor(int value) {
+    if (!contains(value)) {
+      throw new IllegalArgumentException("状态 id " + value + " 超出直接格式位宽 " + bitsPerBlock);
+    }
     return value;
   }
 

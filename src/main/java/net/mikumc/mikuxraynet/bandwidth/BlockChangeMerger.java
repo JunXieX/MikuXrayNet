@@ -299,10 +299,13 @@ public final class BlockChangeMerger extends PacketAdapter implements Listener {
     }
 
     private final WorldContext context;
+    // 锁内封存后该集合只读。每批只需要补正其自身可能写回的坐标。
+    private final Set<Coord> buffered;
     private final ConcurrentHashMap<Coord, Delivery<T>> entries = new ConcurrentHashMap<>();
 
-    LateWrites(WorldContext context) {
+    LateWrites(WorldContext context, Set<Coord> buffered) {
       this.context = context;
+      this.buffered = buffered;
     }
 
     /** 登记一次直发（值已解析）；世界代次不符一律丢弃（见类注释）。 */
@@ -312,6 +315,9 @@ public final class BlockChangeMerger extends PacketAdapter implements Listener {
       }
       for (Update<T> update : updates) {
         Coord coord = new Coord(update.x(), update.y(), update.z());
+        if (buffered != null && !buffered.contains(coord)) {
+          continue;
+        }
         // 同一个键的 compute 是原子的：版本号只会在该坐标自己身上递增，不存在取号与写表之间的窗口
         entries.compute(coord, (ignored, old) ->
             new Delivery<>(old == null ? 1L : old.version() + 1L, update.value()));
@@ -368,7 +374,11 @@ public final class BlockChangeMerger extends PacketAdapter implements Listener {
         new ConcurrentHashMap<>();
 
     LateWrites<T> begin(UUID playerId, WorldContext context) {
-      LateWrites<T> log = new LateWrites<>(context);
+      return begin(playerId, context, null);
+    }
+
+    LateWrites<T> begin(UUID playerId, WorldContext context, Set<Coord> buffered) {
+      LateWrites<T> log = new LateWrites<>(context, buffered);
       logs.compute(playerId, (ignored, list) -> {
         CopyOnWriteArrayList<LateWrites<T>> next = list == null ? new CopyOnWriteArrayList<>() : list;
         next.add(log);
@@ -421,39 +431,20 @@ public final class BlockChangeMerger extends PacketAdapter implements Listener {
   }
 
   /**
-   * 一次「每 tick 位置刷新」的注册：会话 + 句柄 + 退役/失主标志。
+   * 一次位置刷新登记。会话随连接更换，句柄随玩家调度器更换。
    *
    * <p>退役回调跑在关键代码里，只能做内存记账；它必须能回答「摘的是不是我自己这条」——因此回调持有本
    * 对象、用 {@code positionTasks.remove(playerId, slot)} 按<b>注册身份</b>摘除：旧实体迟到的退役摘不到
    * 重建后的新注册，也删不掉新会话的位置快照（{@code PlayerPositionSnapshots#invalidate} 只作用于仍是
    * 当前会话的那一条）。
    */
-  static final class RefreshSlot {
-    /** 登记时的连接会话（{@code PlayerPositionSnapshots} 的持有者；换代即换对象）。 */
+  static final class RefreshSlot extends PlayerTaskSlot {
     final PlayerPositionSnapshots.Session session;
-    /** 登记时该玩家实体的调度器：实体被重建后 owner 会变，旧注册据此判为「已不可能再服务」。 */
-    final EntityScheduler owner;
-    /** 调度返回的句柄（调度失败时不会入表）。 */
-    volatile ScheduledTask handle;
-    /** 退役回调已到达（只做记账，不得操作实体/世界）。 */
-    volatile boolean retired;
-    /** 已判定为「跑在非拥有线程」的僵尸注册：只允许触发一次重建。 */
-    volatile boolean ownerLost;
 
-    RefreshSlot(PlayerPositionSnapshots.Session session, EntityScheduler owner) {
+    RefreshSlot(PlayerPositionSnapshots.Session session, EntityScheduler owner,
+        java.util.function.Consumer<ScheduledTask> cancelHandle) {
+      super(owner, cancelHandle);
       this.session = session;
-      this.owner = owner;
-    }
-
-    /**
-     * 未退役、句柄在、未被取消，且 owner 没被换掉。
-     *
-     * <p>owner 比较不可省：同一玩家重生/切维后实体被重建，旧实体上的任务即便还没被服务端取消，也
-     * 不可能再服务这个玩家——只按 {@code isCancelled()} 判断会把它当成「已有登记」而拒绝重排。
-     */
-    boolean isLive(EntityScheduler current) {
-      ScheduledTask task = handle;
-      return !retired && task != null && !task.isCancelled() && owner == current;
     }
   }
 
@@ -718,6 +709,9 @@ public final class BlockChangeMerger extends PacketAdapter implements Listener {
 
   @EventHandler(ignoreCancelled = true)
   public void onJoin(PlayerJoinEvent event) {
+    if (stopping) {
+      return;
+    }
     Player player = event.getPlayer();
     // 新连接 = 新会话：旧连接（同 UUID）迟到的刷新/退役从此写不进、也删不掉这一代会话。
     // 同名世界重连时世界名一模一样，只有会话能区分两代连接——这是「同世界不同连接不能串」的起点。
@@ -826,33 +820,12 @@ public final class BlockChangeMerger extends PacketAdapter implements Listener {
     if (existing != null && existing.session == session && existing.isLive(owner)) {
       return;
     }
-    RefreshSlot slot = new RefreshSlot(session, owner);
-    ScheduledTask task;
-    try {
-      task = Schedulers.repeatOnEntity(plugin, player, 1L, 1L,
-          () -> refreshPosition(player, playerId, slot), () -> retirePositionTask(playerId, slot));
-    } catch (Throwable throwable) {
-      logThrottled(throwable);
+    RefreshSlot slot = new RefreshSlot(session, owner, this::cancelQuietly);
+    if (!positions.isCurrent(session) || !PlayerTaskSlot.reserve(positionTasks, playerId, existing, slot)) {
       return;
     }
-    if (task == null) {
-      // 实体已退役（调度失败）：无句柄可存，读取侧会因缺快照而 fail-open；看门狗会在 ≤5 秒内补上
-      return;
-    }
-    slot.handle = task;
-    RefreshSlot previous = positionTasks.put(playerId, slot);
-    if (previous != null && previous != slot) {
-      // 旧注册已被新注册替换：它的退役回调按身份摘不到新条目（见 retirePositionTask），句柄必须由这里取消，
-      // 否则旧任务会继续按自己的周期跑（同一玩家两条刷新）
-      previous.retired = true;
-      cancelQuietly(previous.handle);
-    }
-    // 入账后再读一次 volatile stopping（理由同 EntityCuller.scheduleRecheck）：若 stop() 的取消循环
-    // 已经跑完，它看不到这条任务，必须自行取消。
-    if (stopping || slot.retired || !positions.isCurrent(session)) {
-      positionTasks.remove(playerId, slot);
-      cancelQuietly(task);
-    }
+    slot.start(plugin, 1L, () -> refreshPosition(player, playerId, slot),
+        () -> retirePositionTask(playerId, slot), () -> !stopping && positions.isCurrent(session));
   }
 
   /**
@@ -890,14 +863,15 @@ public final class BlockChangeMerger extends PacketAdapter implements Listener {
     }
     if (!positions.isCurrent(slot.session)) {
       // 会话已换代（同一 UUID 的新连接）：本任务的坐标属于上一条连接，一条都不许写
-      retirePositionTask(playerId, slot);
+      positionTasks.remove(playerId, slot);
+      slot.cancel();
       return;
     }
     if (!ownership.isOwnedByCurrentRegion(player)) {
-      // 非拥有线程：不写快照、不刷心跳（否则就是僵尸快照）。用自己的当前实体重建一次即可。
-      if (!slot.ownerLost) {
-        slot.ownerLost = true;
-        positionTasks.remove(playerId, slot);
+      // 失去归属的旧任务仍可能按 tick 运行。只有本次摘除成功才有权失效位置和重排。
+      if (positionTasks.remove(playerId, slot)) {
+        slot.cancel();
+        positions.invalidate(slot.session);
         rescheduleOnCurrentEntity(playerId);
       }
       return;
@@ -954,8 +928,7 @@ public final class BlockChangeMerger extends PacketAdapter implements Listener {
   private void cancelPositionRefresh(UUID playerId) {
     RefreshSlot slot = positionTasks.remove(playerId);
     if (slot != null) {
-      slot.retired = true;
-      cancelQuietly(slot.handle);
+      slot.cancel();
     }
     positions.endSession(playerId);
   }
@@ -1005,10 +978,14 @@ public final class BlockChangeMerger extends PacketAdapter implements Listener {
     }
     try {
       for (Player player : plugin.getServer().getOnlinePlayers()) {
-        if (player == null || positionTasks.containsKey(player.getUniqueId())) {
+        if (player == null) {
           continue;
         }
-        schedulePositionRefresh(player);
+        UUID playerId = player.getUniqueId();
+        // 服务端取消并不保证调用 retired。表里有句柄而心跳已停时也要复核 owner 和句柄。
+        if (!positionTasks.containsKey(playerId) || positions.isStale(playerId)) {
+          schedulePositionRefresh(player);
+        }
       }
     } catch (Throwable ignored) {
       // 在线列表读取失败：下一轮再补
@@ -1044,8 +1021,7 @@ public final class BlockChangeMerger extends PacketAdapter implements Listener {
     for (UUID playerId : new ArrayList<>(positionTasks.keySet())) {
       RefreshSlot slot = positionTasks.remove(playerId);
       if (slot != null) {
-        slot.retired = true;
-        cancelQuietly(slot.handle);
+        slot.cancel();
       }
     }
   }
@@ -1170,8 +1146,8 @@ public final class BlockChangeMerger extends PacketAdapter implements Listener {
     try {
       synchronized (target) {
         // 同 flushInternal：登记簿先于 flushed 置位发布（顺序不可换，见那里的说明）。
-        if (target.cancelledPackets > 0) {
-          lateLog = lateWrites.begin(target.uuid, target.context);
+        if (target.cancelledPackets > 0 && !target.flushed.get()) {
+          lateLog = lateWrites.begin(target.uuid, target.context, target.buffered);
           lateLease = leaseFor(target.uuid, lateLog);
         }
         // 与 flush 共用同一个「恰好处理一次」闸：谁先拿到 flushed 谁负责，另一方成 no-op
@@ -1354,12 +1330,13 @@ public final class BlockChangeMerger extends PacketAdapter implements Listener {
    * （自愈），后者说明两份来源长期不一致（要么索引漏接事件，要么刷新跑在非拥有线程上，见
    * {@code ThrottleStats#indexRepaired} 与 {@code #snapshotResync}）。
    *
-   * <p>封包线程不触碰实体状态：只读两份快照，一次 CHM 读 + 一次心跳读，零分配。
+   * <p>坐标与心跳均从本包固定的会话读取，不按 UUID 分别寻找持有者。
    */
-  private PlayerPositionSnapshots.Position verifiedSnapshot(UUID playerId, String indexWorld) {
+  private PlayerPositionSnapshots.Position verifiedSnapshot(PlayerPositionSnapshots.Session connection,
+      String indexWorld) {
     try {
-      PlayerPositionSnapshots.Position position = positions.get(playerId);
-      if (position == null || !position.positionKnown() || positions.isStale(playerId)) {
+      PlayerPositionSnapshots.Position position = connection == null ? null : connection.position();
+      if (position == null || !position.positionKnown() || positions.isStale(connection, position)) {
         // 冻结/缺失的快照比没有快照更危险：坐标停在切维前的位置，会把玩家脚下的变更判成「远」。
         noticeSnapshotFailOpen(null);
         stats.worldUnknown.increment();
@@ -1731,7 +1708,7 @@ public final class BlockChangeMerger extends PacketAdapter implements Listener {
     if (connection != null && current != connection) {
       return false;
     }
-    return stillSameWorld(playerId, pinned);
+    return stillSameWorld(playerId, pinned, current);
   }
 
   /** 异步派发一次全量交付（能力闸置位后用：让已缓冲的原包立刻离开本模块）。 */
@@ -1790,9 +1767,10 @@ public final class BlockChangeMerger extends PacketAdapter implements Listener {
     // 因此必须在<b>任何入缓冲路径之前</b>直通——包括坐标数 < MULTI_BLOCK_BATCH_THRESHOLD 的小补发包，
     // 它们最容易被窗口吃掉。判定按随包标记（一次 instanceof，无共享状态、无淘汰、无锁）。
     // 直通之余仍要作废旧态：缓冲里/在途批次里同坐标的旧值不得把补发包刚写下的最终态盖回去。
-    if (orderingUnavailable.get()) {
+    if (stopping || orderingUnavailable.get()) {
       // 有序交付能力不可用（随包写出复核发不出去）：对该连接从源头直通——不延迟、不取消原包。
       // 已缓冲的那批由 orderingUnavailable 置位时的 flushAll 交付，绝不留下已取消却没发出去的包。
+      rememberDeliveredOnUnverified(event, PlayerWorldIndex.context(player.getUniqueId()));
       stats.blockChangesPassed.increment();
       return;
     }
@@ -1824,7 +1802,7 @@ public final class BlockChangeMerger extends PacketAdapter implements Listener {
     // 入口两源一致闸（本模块的世界归属判定）：索引世界与活快照世界必须一致、坐标已知、心跳新鲜。
     // 任一侧未知或冲突 → 原包即时放行（见 verifiedSnapshot）。方块变更包不含世界标识，封包线程没有
     // 第二种信息来源；旧实现在这里比较「快照世界」与「快照世界」（恒相等），那道守卫从未生效。
-    PlayerPositionSnapshots.Position snapshot = verifiedSnapshot(player.getUniqueId(), worldName);
+    PlayerPositionSnapshots.Position snapshot = verifiedSnapshot(connection, worldName);
     if (snapshot == null || connection == null) {
       // 原包即时放行，但若同一世界代次的旧批已经取消待发，仍必须记「这些坐标已有新态下发」，
       // 否则窗口末的旧值会把刚下发的新态盖回去（方块回退）。登记只按坐标并复核代次，绝不据此丢整批。
@@ -1832,6 +1810,7 @@ public final class BlockChangeMerger extends PacketAdapter implements Listener {
       stats.blockChangesPassed.increment();
       return;
     }
+    UUID playerId = connection.playerId();
 
     // 解析前短路：MULTI_BLOCK_CHANGE 的坐标数与「段原点 + 每格一个 packed short」都能直接读出，
     // 无需把整包解析成 List<Update<WrappedBlockData>>（每坐标一个 WrappedBlockData 反射包装 + 一条
@@ -1853,7 +1832,6 @@ public final class BlockChangeMerger extends PacketAdapter implements Listener {
       if (coordShorts != null && bypassesMerge(true, coordShorts.length)) {
         recordTracePass(worldName, true, coordShorts, section);
         // 未封存窗口只需要坐标；旧批尚在写出时，还需要原包中的最新方块状态。
-        UUID playerId = player.getUniqueId();
         if (!lateWrites.needsPassTracking(playerId, pending.containsKey(playerId))) {
           stats.blockChangesPassed.increment();
           return;
@@ -1873,7 +1851,7 @@ public final class BlockChangeMerger extends PacketAdapter implements Listener {
     if (quickCoordinates != null) {
       int quickCount = quickCoordinates.length / 3;
       if (shouldPassThroughImmediately(snapshot, quickCoordinates, quickCount)) {
-        rememberDeliveredCoords(event, player.getUniqueId(), context, quickCoordinates, quickCount);
+        rememberDeliveredCoords(event, playerId, context, quickCoordinates, quickCount);
         stats.blockChangesPassed.increment();
         recordTracePass(worldName, event.getPacketType() == PacketType.Play.Server.MULTI_BLOCK_CHANGE,
             quickCoordinates, quickCount);
@@ -1892,7 +1870,7 @@ public final class BlockChangeMerger extends PacketAdapter implements Listener {
     if (shouldPassThroughImmediately(snapshot, updates)) {
       // 记录本窗口内已有更新下发的坐标：合并窗口内可能有同一方块的旧状态仍在缓冲，
       // 若不标记会在窗口到期后晚到并把新态覆盖回去（方块短暂回退）。
-      rememberDelivered(player.getUniqueId(), context, updates);
+      rememberDelivered(playerId, context, updates);
       stats.blockChangesPassed.increment();
       recordTracePass(worldName, updates);
       return;
@@ -1905,7 +1883,7 @@ public final class BlockChangeMerger extends PacketAdapter implements Listener {
     // 窗口到期会把旧态写回客户端，覆盖刚由本包下发的<b>新态</b>（方块回退）。
     // 不必担心误删新态：同坐标若之后又被重新缓冲，缓冲循环会撤销该标记（见上面的 remove）。
     if (bypassesMerge(event.getPacketType() == PacketType.Play.Server.MULTI_BLOCK_CHANGE, updates.size())) {
-      rememberDelivered(player.getUniqueId(), context, updates);
+      rememberDelivered(playerId, context, updates);
       stats.blockChangesPassed.increment();
       recordTracePass(worldName, updates);
       return;
@@ -1913,7 +1891,7 @@ public final class BlockChangeMerger extends PacketAdapter implements Listener {
 
     int maxPending = config.maxPendingEntries();
     if (!fitsPendingWindow(0, updates.size(), maxPending)) {
-      rememberDelivered(player.getUniqueId(), context, updates);
+      rememberDelivered(playerId, context, updates);
       stats.blockChangesPassed.increment();
       return;
     }
@@ -1923,20 +1901,27 @@ public final class BlockChangeMerger extends PacketAdapter implements Listener {
     // 与 flush() 在同一把锁内判定「缓冲是否已被冲刷」：若已冲刷则重取新缓冲，
     // 否则会把原包加进已废弃的缓冲里，导致该包永远得不到放行（卡包）。
     while (true) {
-      target = pending.computeIfAbsent(player.getUniqueId(),
+      target = pending.computeIfAbsent(playerId,
           uuid -> new Pending(uuid, config.maxPendingEntries()));
       synchronized (target) {
         if (target.flushed.get()) {
           continue;
         }
         WorldContext pinned = target.context;
-        if (pinned != null && pinned.session() != context.session()) {
+        if ((pinned != null && pinned.session() != context.session())
+            || (target.connection != null && target.connection != connection)) {
           break;
         }
-        if (!fitsPendingWindow(target.batch.size(), updates.size(), maxPending)) {
-          // 必须在这个窗口的锁内作废旧值，不能在放锁后误标随后建立的新窗口。
-          for (Update<WrappedBlockData> update : updates) {
-            target.rememberPass(update.x(), update.y(), update.z());
+        // 解析期间可能已重连或停用。新建空窗没有定时器，必须随本次放行一并摘除。
+        if (stopping || orderingUnavailable.get() || !positions.isCurrent(connection)
+            || !fitsPendingWindow(target.batch.size(), updates.size(), maxPending)) {
+          if (target.timer == null) {
+            target.flushed.set(true);
+            pending.remove(target.uuid, target);
+          } else {
+            for (Update<WrappedBlockData> update : updates) {
+              target.rememberPass(update.x(), update.y(), update.z());
+            }
           }
           break;
         }
@@ -1948,6 +1933,8 @@ public final class BlockChangeMerger extends PacketAdapter implements Listener {
           try {
             target.timer = flusher.schedule(() -> flush(scheduled), window, TimeUnit.MILLISECONDS);
           } catch (Throwable rejected) {
+            target.flushed.set(true);
+            pending.remove(target.uuid, target);
             logThrottled(rejected);
             break;
           }
@@ -1986,7 +1973,7 @@ public final class BlockChangeMerger extends PacketAdapter implements Listener {
 
     if (!buffered) {
       // 原包直发；可能还有同一接收者、同一代世界的旧批已封存，等候写出。
-      lateWrites.record(player.getUniqueId(), context, updates);
+      lateWrites.record(playerId, context, updates);
       stats.blockChangesPassed.increment();
       return;
     }
@@ -2120,8 +2107,8 @@ public final class BlockChangeMerger extends PacketAdapter implements Listener {
         // 往缓冲记账（sameWorldGeneration 见 flushed 直接返回 false），转而在「已封存」分支登记到本簿；
         // 两者以这次 CAS 为分界，中间不留记账真空。CAS 是 volatile 写，与上面的 CHM 发布构成
         // happens-before：读到 flushed=true 的直发一定能看到这本登记簿。
-        if (target.cancelledPackets > 0) {
-          lateLog = lateWrites.begin(target.uuid, target.context);
+        if (target.cancelledPackets > 0 && !target.flushed.get()) {
+          lateLog = lateWrites.begin(target.uuid, target.context, target.buffered);
           lateLease = leaseFor(target.uuid, lateLog);
         }
         // 「是否已冲刷」与缓冲读写共用同一把锁，保证不会边冲刷边追加
@@ -2140,18 +2127,20 @@ public final class BlockChangeMerger extends PacketAdapter implements Listener {
           // 两次读会把「决策依据」与「取证文字」拉到两个不同时刻，现场就会出现自相矛盾的丢弃记录。
           WorldContext now = PlayerWorldIndex.context(target.uuid);
           indexWorld = now == null ? null : now.worldName();
-          PlayerPositionSnapshots.Position snapshot = positions.get(target.uuid);
-          boolean snapshotFresh = snapshot != null && !positions.isStale(target.uuid);
+          PlayerPositionSnapshots.Session current = positions.session(target.uuid);
+          PlayerPositionSnapshots.Position snapshot = current == null ? null : current.position();
+          boolean snapshotFresh = snapshot != null && !positions.isStale(current, snapshot);
           currentWorld = snapshotFresh ? snapshot.world() : null;
-          // 接收连接是否还是入缓冲时那条（与世界名、快照新鲜度都无关；判定表里排在最前）
-          boolean sameConnection = target.connection == null
-              || positions.session(target.uuid) == target.connection;
+          boolean sameConnection = target.connection == null || current == target.connection;
           verdict = FlushWorld.classify(pinned, now, snapshotFresh, currentWorld, sameConnection);
         }
         if (verdict == FlushWorld.CHANGED) {
           discarded = target.cancelledPackets;
           target.batch.clear();
           target.passed.clear();
+        } else if (verdict == FlushWorld.PREVIOUS_CONNECTION) {
+          // 没有合法接收方，不为旧连接执行聚簇或复制通过列表。
+          cancelled = target.cancelledPackets;
         } else {
           cancelled = target.cancelledPackets;
           // 封存到此完成：target 已被 pending.remove 摘除、flushed 已置位。此后任何写入方都必须先经
@@ -2274,7 +2263,7 @@ public final class BlockChangeMerger extends PacketAdapter implements Listener {
     // 若这段时间里两份来源已经一致地证明换了世界，就不再把旧世界坐标画到新世界（鬼影方块）。
     // 判据与冲刷入口同一张表（FlushWorld.classify），因此这里的丢弃同样要求两源一致，不是单侧猜测；
     // 世界暂时未知 / 冲突时保留「不丢」语义（同一有效连接上的已取消批次绝不因此蒸发）。
-    if (!stillSameWorld(playerId, pinned)) {
+    if (!stillSameWorld(playerId, pinned, current)) {
       stats.discarded(ThrottleStats.DiscardSource.FLUSH_SNAPSHOT, cancelled);
       trace.record(BlockUpdateTrace.Decision.DISCARD,
           pinned == null ? null : pinned.worldName(), false, cancelled, 0, 0, 0,
@@ -2331,22 +2320,21 @@ public final class BlockChangeMerger extends PacketAdapter implements Listener {
   /**
    * 送出前复核：此刻的两份来源是否仍指向缓冲时固定的那个世界。
    *
-   * <p>只回答一件事：<b>是否已证明换了世界</b>（{@link FlushWorld#CHANGED}）。未知 / 冲突一律照常发送——
-   * 宁可让客户端短暂看到旧世界坐标（随区块重建自愈），也不把已取消的更新丢掉（永久缺格）。
+   * <p>两源证实切维或同名世界换代时不再投递。世界未知或冲突时继续交付已取消的原包。
    *
    * @param pinned 入缓冲时固定的世界上下文（{@code null} = 历史缓冲，直接放行）
    */
-  private boolean stillSameWorld(UUID playerId, WorldContext pinned) {
+  private boolean stillSameWorld(UUID playerId, WorldContext pinned,
+      PlayerPositionSnapshots.Session current) {
     if (pinned == null) {
       return true;
     }
     try {
       WorldContext now = PlayerWorldIndex.context(playerId);
-      PlayerPositionSnapshots.Position snapshot = positions.get(playerId);
-      boolean fresh = snapshot != null && !positions.isStale(playerId);
-      // 连接身份已在 deliver 入口核对过（本方法只处理「同一连接」的世界复核），故 sameConnection 传 true
-      return FlushWorld.classify(pinned, now, fresh, fresh ? snapshot.world() : null, true)
-          != FlushWorld.CHANGED;
+      PlayerPositionSnapshots.Position snapshot = current == null ? null : current.position();
+      boolean fresh = snapshot != null && !positions.isStale(current, snapshot);
+      FlushWorld verdict = FlushWorld.classify(pinned, now, fresh, fresh ? snapshot.world() : null, true);
+      return verdict != FlushWorld.CHANGED && verdict != FlushWorld.PREVIOUS_CONNECTION;
     } catch (Throwable throwable) {
       logThrottled(throwable);
       return true; // 读不到 → 照常发送（绝不把异常当「已换世界」）
@@ -2458,47 +2446,54 @@ public final class BlockChangeMerger extends PacketAdapter implements Listener {
   }
 
   /**
-   * 纯函数：合并包写回的 packed 坐标是否与意图逐项一致，且（小包）无重复坐标。
+   * 纯函数：合并包写回的 packed 坐标是否与意图逐项一致，且无重复坐标。
    *
    * <p><b>为什么必须校验内容</b>：合并包把绝对方块坐标压成段内 {@code short}。若两个坐标落进同一个
    * packed short（例如同一 x/z、y 与 y+1 的两片门被算错），客户端会把两条状态都应用到同一个位置上：
    * 另一片方块永远收不到更新，表现为「门只开一半、没开的那半还挡人」，而长度校验看不出来。
    *
-   * <p>重复检测只在不超过 {@link #DUPLICATE_SCAN_LIMIT} 条时做：这条路径在封包线程上，排序 + 扫描的
-   * 成本必须与包大小相称；超过该规模的都是显形批量包（每坐标只出现一次），重复检测的价值远低于分配成本。
+   * <p>段内坐标只有 4096 种。小包直接比较，其余包用 64 个 long 标记，避免大包跳过重复检查。
    *
    * @param written  实际写进包的 packed 坐标（回读所得），可为 {@code null}
    * @param intended 意图写入的坐标序列（顺序必须一致）
-   * @return true 表示一致；{@code null} / 长度不符 / 任一项坐标不符 / 小包内出现重复坐标 → false
+   * @return true 表示一致；{@code null} / 长度不符 / 任一项坐标不符 / 出现重复坐标 → false
    */
   static boolean verifyPositions(short[] written, List<Update<WrappedBlockData>> intended) {
     if (written == null || intended == null || written.length != intended.size()
-        || written.length == 0) {
+        || written.length == 0 || written.length > DUPLICATE_SCAN_LIMIT) {
       return false;
     }
+    long[] seen = written.length <= 8 ? null : new long[DUPLICATE_SCAN_LIMIT / Long.SIZE];
     for (int i = 0; i < written.length; i++) {
       int raw = SectionCoords.unsigned(written[i]);
       Update<WrappedBlockData> update = intended.get(i);
-      if ((update.x() & SectionCoords.LOCAL_MASK) != SectionCoords.x(raw)
+      // 按协议拆出每个分量独立比对，避免把发送侧同一个打包错误重复一遍。
+      if (update == null || raw >= DUPLICATE_SCAN_LIMIT
+          || (update.x() & SectionCoords.LOCAL_MASK) != SectionCoords.x(raw)
           || (update.y() & SectionCoords.LOCAL_MASK) != SectionCoords.y(raw)
           || (update.z() & SectionCoords.LOCAL_MASK) != SectionCoords.z(raw)) {
         return false;
       }
-    }
-    if (written.length <= DUPLICATE_SCAN_LIMIT) {
-      short[] sorted = written.clone();
-      java.util.Arrays.sort(sorted);
-      for (int i = 1; i < sorted.length; i++) {
-        if (sorted[i] == sorted[i - 1]) {
+      if (seen == null) {
+        for (int j = 0; j < i; j++) {
+          if (written[j] == written[i]) {
+            return false;
+          }
+        }
+      } else {
+        int word = raw >>> 6;
+        long mask = 1L << (raw & 63);
+        if ((seen[word] & mask) != 0L) {
           return false;
         }
+        seen[word] |= mask;
       }
     }
     return true;
   }
 
-  /** 合并包重复坐标检测的规模上限（见 {@link #verifyPositions}）。 */
-  static final int DUPLICATE_SCAN_LIMIT = 512;
+  /** 同一 section 的 12 位段内坐标空间。 */
+  static final int DUPLICATE_SCAN_LIMIT = 1 << 12;
 
   /** 最近处置环（诊断用）。 */
   public BlockUpdateTrace trace() {

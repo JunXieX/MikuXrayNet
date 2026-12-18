@@ -6,12 +6,12 @@ import java.util.BitSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Random;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.IntConsumer;
 import java.util.function.IntPredicate;
 import java.util.logging.Level;
 import java.util.logging.Logger;
+import java.util.stream.IntStream;
 import net.mikumc.mikuxraynet.codec.Chunk;
 import net.mikumc.mikuxraynet.codec.ChunkCodec;
 import net.mikumc.mikuxraynet.codec.ChunkSection;
@@ -32,8 +32,8 @@ import net.mikumc.mikuxraynet.registry.BlockStateRegistry;
  *   <li>{@code enclosed}（旧行为）：只有当目标方块的上下左右前后 6 个正交方向全部被遮挡
  *       （即该方块在客户端「不可见」）时才替换为伪装方块；任一方向未遮挡——包括世界上下界之外、
  *       以及 section 缺失——都按「暴露」处理并保持原样。对角方向的方块不参与遮挡判定。</li>
- *   <li>{@code all}（默认）：所有目标方块一律伪装，<b>不做</b> 6 面遮挡判定，因此矿洞壁上的
- *       裸露矿也会被伪装；由邻近显形在玩家靠近且可见时还原真实方块（见 {@code ProximityRevealer}）。</li>
+ *   <li>{@code all}（默认）：目标方块一律伪装。开启 keep-exposed-ores 后，仅对指定矿物做六面判定，
+ *       保留暴露的矿物。其它目标由邻近显形在玩家靠近且可见时还原（见 {@code ProximityRevealer}）。</li>
  * </ul>
  *
  * <p><b>区块边界</b>：越过本区块的 6 个面时改查 {@link NeighborEdges}（邻块贴边一层快照）。
@@ -60,30 +60,23 @@ import net.mikumc.mikuxraynet.registry.BlockStateRegistry;
  *
  * <p><b>关键优化</b>：
  * <ul>
- *   <li>section 级预筛：全空气（封包头 blockCount==0）与<b>调色板里没有目标方块</b>的 section 整段跳过，
- *       不做 4096 次逐格查表（见 {@link ChunkSection#paletteCouldContain}）；</li>
- *   <li>非目标方块只做一次位图查询即跳过，不做任何邻居判定；</li>
- *   <li>整块区块无任何改动时直接返回原字节数组，完全不触发重编码；</li>
- *   <li>只有真正被改动的 section 才重编码（未改动的 section 由 codec 原样搬运原始字节）；</li>
- *   <li>无逐世界覆盖时按世界名取档案不走任何 Map；预算充足时各候选表直接共享预构建数组
- *       （表本身不拷贝，只分配一次候选表容器数组）。</li>
+ *   <li>按绝对高度范围、全空气标记和调色板依次预筛，命中时把目标格与整段引用计数一次收齐。</li>
+ *   <li>在首次改写前按原始几何筛掉暴露目标，只为密集段按需建立本段的伪装遮挡位图。</li>
+ *   <li>整块区块无改动时返回原字节，部分改动时由 codec 原样搬运未改动段。</li>
+ *   <li>候选表与跨分段去重后的候选状态在档案构建时预计算，预算充足时直接共享。</li>
  * </ul>
  *
  * <p>本类不做任何 Bukkit 访问，可在工作线程安全运行。
  */
 public final class ObfuscationProcessor {
 
-  private static final int SECTION_VOLUME = 4096;
   private static final int[] NO_POSITIONS = new int[0];
 
   /** 建表失败的一次性中文提示闸门：建表对每个区块都跑，异常一旦成片会刷屏淹没真日志。 */
   private static final AtomicBoolean CAPTURE_FAILURE_WARNED = new AtomicBoolean();
 
   /**
-   * 触发「位图 6 面判定」的单段目标数阈值：低于它时读实时状态 + undo log 更便宜。
-   *
-   * <p>洞穴形态每段约 256 个目标（全段候选），主世界地下 / 稀疏矿脉每段几十个；
-   * 阈值取 128 正好把前者纳入、后者挡在旧路径。
+   * 单段目标达到此数量时，用本段位图做六面判定。稀疏段按需读取原始方块即可。
    */
   private static final int BITMAP_FACE_MIN_TARGETS = 128;
   /** 与包内其它类同名的日志通道（本类不持有插件实例，只借同名 logger 输出一次性提示）。 */
@@ -91,6 +84,32 @@ public final class ObfuscationProcessor {
 
   /** 调色板选项：压缩收缩 + 自检 + 位宽预算封顶（含单值/低位宽降级）。 */
   public record PaletteOptions(boolean strictVerify, boolean widthBudget) {
+  }
+
+  /** 候选段的目标位置和调色板引用计数。高度范围只裁剪位置，计数仍覆盖整段。 */
+  private static final class TargetList implements IntConsumer {
+    private final int firstIndex;
+    private final int endIndex;
+    final int[] counts;
+    int[] values = NO_POSITIONS;
+    int size;
+
+    TargetList(int firstIndex, int endIndex, int[] counts) {
+      this.firstIndex = firstIndex;
+      this.endIndex = endIndex;
+      this.counts = counts;
+    }
+
+    @Override
+    public void accept(int index) {
+      if (index < firstIndex || index >= endIndex) {
+        return;
+      }
+      if (size == values.length) {
+        values = size == 0 ? new int[64] : Arrays.copyOf(values, size << 1);
+      }
+      values[size++] = index;
+    }
   }
 
   /**
@@ -106,31 +125,6 @@ public final class ObfuscationProcessor {
    *                            异步实体遮挡时为非 null。调用方把它随改写结果一并缓存，使缓存命中的区块
    *                            也能恢复遮挡数据（否则命中路径不解码、拿不到位图）。
    */
-  /**
-   * 目标格索引收集器：建表/扫描合并那一遍遍历把命中格按升序写入这里，供改写循环消费。
-   *
-   * <p>容量按需翻倍；一个候选 section 的命中数通常只有几十~几百，初始 64 足够。
-   */
-  private static final class TargetList implements IntConsumer {
-
-    int[] values = new int[64];
-    int size;
-
-    @Override
-    public void accept(int value) {
-      if (size == values.length) {
-        values = Arrays.copyOf(values, size << 1);
-      }
-      values[size++] = value;
-    }
-  }
-
-  /**
-   * 建表阶段的产出：可选的缓存负载 + 可选的「改写前原始几何」遮挡位图列（enclosed 模式 6 面判定用）。
-   */
-  private record Prepared(byte[] payload, SectionOcclusion[] antiColumn) {
-  }
-
   public record Result(byte[] data, int[] obfuscatedPositions, String failure, int[] sectionBits,
       byte[] occlusion) {
 
@@ -143,6 +137,11 @@ public final class ObfuscationProcessor {
     public boolean failed() {
       return failure != null;
     }
+  }
+
+  /** 下标 0 是回落表，后续按 band 的声明顺序排列。表构建后只读。 */
+  private record ReplacementTable(int[] ids, int[] cumulative) {
+    private static final ReplacementTable EMPTY = new ReplacementTable(new int[0], new int[0]);
   }
 
   /**
@@ -166,6 +165,8 @@ public final class ObfuscationProcessor {
     final int[] bandMaxY;
     final int[][] bandIds;
     final int[][] bandCum;
+    private final ReplacementTable[] tables;
+    private final int[] distinctReplacements;
     /** 生效高度范围（含端点）；{@code Integer.MIN_VALUE}/{@code Integer.MAX_VALUE} = 不限制。 */
     final int minY;
     final int maxY;
@@ -191,14 +192,22 @@ public final class ObfuscationProcessor {
     WorldProfile(BitSet targets, int[] replacementIds, int[] replacementCum,
         int[] bandMinY, int[] bandMaxY, int[][] bandIds, int[][] bandCum,
         int minY, int maxY, boolean obfuscateAll, boolean useBlockBelow, BitSet keepExposedTargets) {
-      this.targets = targets;
+      this.targets = (BitSet) targets.clone();
       this.keepExposedTargets = (BitSet) keepExposedTargets.clone();
       this.replacementIds = replacementIds.clone();
       this.replacementCum = replacementCum.clone();
       this.bandMinY = bandMinY.clone();
       this.bandMaxY = bandMaxY.clone();
-      this.bandIds = bandIds.clone();
-      this.bandCum = bandCum.clone();
+      this.bandIds = Arrays.stream(bandIds).map(int[]::clone).toArray(int[][]::new);
+      this.bandCum = Arrays.stream(bandCum).map(int[]::clone).toArray(int[][]::new);
+      this.tables = new ReplacementTable[this.bandIds.length + 1];
+      this.tables[0] = new ReplacementTable(this.replacementIds, this.replacementCum);
+      for (int i = 0; i < this.bandIds.length; i++) {
+        this.tables[i + 1] = new ReplacementTable(this.bandIds[i], this.bandCum[i]);
+      }
+      // 仅预算按并集计数，随机抽取仍按各表原有顺序与累计权重。
+      this.distinctReplacements = IntStream.concat(Arrays.stream(this.replacementIds),
+          Arrays.stream(this.bandIds).flatMapToInt(Arrays::stream)).distinct().toArray();
       this.minY = minY;
       this.maxY = maxY;
       this.obfuscateAll = obfuscateAll;
@@ -219,11 +228,12 @@ public final class ObfuscationProcessor {
           bandIds, bandCum, minY, maxY, obfuscateAll, value, keepExposedTargets);
     }
 
-    /** 是否具备生效条件（有目标方块，且回落表或任一 band 表有候选）。 */
+    /** enclosed 判定全部目标，all 只判定明确要求保留露面的矿物。 */
     boolean requiresFaces() {
       return !obfuscateAll || !keepExposedTargets.isEmpty();
     }
 
+    /** 是否同时有目标方块和至少一张可用的候选表。 */
     boolean active() {
       return !targets.isEmpty() && (replacementIds.length > 0 || bandIds.length > 0);
     }
@@ -487,24 +497,7 @@ public final class ObfuscationProcessor {
   private final WorldProfile[][] overrideProfiles;
   /** 逐世界配置来源；{@code null} 表示无逐世界支持（测试构造），一律用维度档案。 */
   private final AntiXrayConfig config;
-  /**
-   * 逐维度的「世界名 → 已匹配档案」缓存（首个该世界的区块解析一次，此后 O(1)）。
-   *
-   * <p><b>为什么按维度分开</b>：覆盖段的生效值回落「该世界所属维度」，同一世界名在不同维度下
-   * 应命中不同档案；分表后既避免键拼接产生新分配，也不会因同名世界跨维度而串档。
-   * 值不可变（含 {@link #NO_OVERRIDE} 哨兵），多线程安全。
-   */
-  private final ConcurrentHashMap<String, WorldProfile>[] overrideCache;
-  /**
-   * 单维度「世界名 → 档案」缓存条数上限。
-   *
-   * <p>世界名在实践中是个位数（主世界/下界/末地 + 少量副本世界），但动态建图的服务器可能产生大量
-   * 一次性世界名，若不做上界这张表会随服务器寿命无界增长。超限即整体清空——只是下次重新解析一次
-   * （{@code matchOverride} 是纯字符串匹配），零正确性影响。
-   */
-  private static final int OVERRIDE_CACHE_MAX = 4096;
-  /** 「未命中任何覆盖段」的哨兵值（避免用 null 表示「已查询但无覆盖」而反复匹配）。 */
-  private static final WorldProfile NO_OVERRIDE = WorldProfile.EMPTY;
+  private final boolean active;
 
   /**
    * 直接用「已解析」的数据构造（供单测与显式装配使用）；伪装模式为 {@code enclosed}
@@ -601,7 +594,6 @@ public final class ObfuscationProcessor {
    * @param overrideProfiles  各覆盖段档案：{@code [覆盖段下标][维度下标]}
    * @param entityOcclusionTable 实体遮挡口径表（仅建位图用）；null 表示与 {@code occlusionTable} 相同
    */
-  @SuppressWarnings("unchecked")
   ObfuscationProcessor(ChunkCodec codec, IntPredicate occlusionTable, boolean layerObfuscation,
       boolean missingPolicyHide, PaletteOptions paletteOptions, IntPredicate belowUsable,
       WorldProfile defaultProfile, WorldProfile[] dimensionProfiles,
@@ -616,15 +608,13 @@ public final class ObfuscationProcessor {
     this.belowUsable = belowUsable;
     this.occlusionStores = occlusionStores;
     this.defaultProfile = defaultProfile;
-    this.dimensionProfiles = dimensionProfiles;
-    this.overrideProfiles = overrideProfiles;
-    this.config = config;
-    ConcurrentHashMap<String, WorldProfile>[] caches =
-        new ConcurrentHashMap[AntiXrayConfig.Dimension.values().length];
-    for (int d = 0; d < caches.length; d++) {
-      caches[d] = new ConcurrentHashMap<>();
+    this.dimensionProfiles = dimensionProfiles.clone();
+    this.overrideProfiles = new WorldProfile[overrideProfiles.length][];
+    for (int i = 0; i < overrideProfiles.length; i++) {
+      this.overrideProfiles[i] = overrideProfiles[i].clone();
     }
-    this.overrideCache = caches;
+    this.config = config;
+    this.active = hasActiveProfile();
   }
 
   /**
@@ -747,6 +737,10 @@ public final class ObfuscationProcessor {
 
   /** 是否具备生效条件（任一维度档案或任一世界覆盖档案的目标与伪装候选都已解析）。 */
   public boolean isActive() {
+    return active;
+  }
+
+  private boolean hasActiveProfile() {
     for (WorldProfile profile : dimensionProfiles) {
       if (profile.active()) {
         return true;
@@ -850,15 +844,6 @@ public final class ObfuscationProcessor {
       return new Result(source, NO_POSITIONS, null, null, null);
     }
 
-    Random random = new Random(seed);
-    int[] positions = new int[16];
-    int count = 0;
-    boolean changed = false;
-    // 改写 section 的最终位宽（位宽直方图诊断用；null = 无任何改写，不分配）
-    int[] sectionBits = null;
-
-    // 本区块整列的遮挡数据负载（启用异步实体遮挡时非 null，见 captureOcclusion）
-    byte[] occlusion = null;
     Chunk chunk;
     try {
       chunk = codec.decode(source, sectionCount);
@@ -868,226 +853,40 @@ public final class ObfuscationProcessor {
     }
 
     try {
-      boolean rangeLimited = profile.minY != Integer.MIN_VALUE || profile.maxY != Integer.MAX_VALUE;
-      boolean bandDriven = profile.bandMinY.length > 0;
-      // section 级预筛（封包侧判空）：全空气（封包头 blockCount==0）与本段调色板里没有目标方块的
-      // section 整段跳过，省下它们各 4096 次逐格查表（见 ChunkSection#paletteCouldContain）。
-      // 判定一次性算在循环外：热循环里只读一个布尔数组，不引入任何接口调用。
-      // 必须放在建表之前：建表与逐格扫描合并成同一遍遍历时，需要先知道哪些段要收集目标索引。
-      boolean[] sectionCandidates = selectCandidateSections(chunk, profile);
-      // 每个候选段收集到的目标格索引（升序）；非候选段为 null。
-      TargetList[] targetLists = new TargetList[sectionCount];
-      // 每个候选段「调色板条目 → 目标命中次数」：供 compactPalette 跳过频次扫描；直接调色板为 null。
-      int[][] targetCounts = new int[sectionCount][];
-      // 异步实体遮挡建表（在改写之前，位图反映真实世界几何）：未启用该功能时 stores 为 null，
-      // 只做目标收集（仍是一遍遍历）；启用时同一遍遍历同时建位图并收集目标。
-      Prepared prepared = captureOcclusion(chunk, worldName, chunkX, chunkZ, worldMinY,
-          occlusionStamps, sectionCandidates, targetLists, targetCounts, profile);
-      occlusion = prepared.payload();
-      SectionOcclusion[] antiColumn = prepared.antiColumn();
+      TargetList[] targets = new TargetList[sectionCount];
+      byte[] occlusion = captureOcclusion(chunk, worldName, chunkX, chunkZ, worldMinY,
+          occlusionStamps, targets, profile);
+      // 先按原始几何确定整列可伪装位置，再按升序写入。上下段互查时都还没有写入伪装方块。
+      int eligible = selectCoveredTargets(chunk, targets, profile, neighbors);
+      if (eligible == 0) {
+        return new Result(source, NO_POSITIONS, null, null, occlusion);
+      }
 
-      // enclosed 模式的滚动改写日志：保留「上一段」的 undo log（y-1 跨段判定要用，见循环内说明）。
-      // mode=all 时恒为 null，零开销。
-      UndoLog previousUndoLog = null;
-
-      for (int sectionIndex = 0; sectionIndex < chunk.getSectionCount(); sectionIndex++) {
-        if (!sectionCandidates[sectionIndex]) {
-          // 该段不会被改写 ⇒ 它的实时状态就是原始状态，下一段的 y-1 直接读实时值即可。
-          // 必须显式清空：否则 previousUndoLog 会停留在「更早的某个候选段」，
-          // 下一段做 y-1 判定时就会拿错段的快照去查，得到完全错误的遮挡结论。
-          previousUndoLog = null;
+      Random random = new Random(seed);
+      int[] positions = new int[eligible];
+      int count = 0;
+      int[] sectionBits = null;
+      for (int i = 0; i < sectionCount; i++) {
+        TargetList list = targets[i];
+        if (list == null || list.size == 0) {
           continue;
         }
-        ChunkSection section = chunk.getSection(sectionIndex);
-        // enclosed 模式的 6 面判定必须基于「本趟改写之前」的原始状态。
-        //
-        // 为什么：判定函数 isOccluding 直接读 section.getBlockState(...)，而逐格循环按 index 升序
-        // （y<<8|z<<4|x）推进，因此 y-1 / x-1 / z-1 三个相邻面此刻可能**已经被本趟替换成伪装方块**。
-        // 若伪装方块不遮挡（自定义权重允许配 glass 等非遮挡方块），这些邻面就会被误判成「未遮挡」，
-        // 于是本该伪装的掩埋矿被当作「暴露矿」跳过 —— 真实矿原样下发给透视端，而统计（改写数/替换数）
-        // 一切正常，完全静默。反向（伪装方块遮挡而原矿不遮挡）则会多伪装，同样偏离真实几何。
-        // 只在 enclosed 模式付这份快照成本（每段 16 KB，且仅对含目标的候选段）；mode=all 零开销。
-        //
-        // 注意快照必须<b>滚动保留前一段</b>：6 面判定里的 y-1 会落到「上一段」，而循环按 sectionIndex
-        // 升序推进——上一段此刻已经改写完了。只快照当前段的话，y-1 仍会读到伪装值（漏伪装原样保留）。
-        // y+1 落到「下一段」，尚未开始改写，读实时状态即等于原始状态，无需快照。
-        UndoLog previousUndoLogSnapshot = previousUndoLog;
-        // 用「改写日志（undo log）」而不是整段 4096 格快照：只记录本趟真正被替换的格子（下标 → 原状态）。
-        // 快照的代价是每候选段 16 KB、单区块峰值可达 384 KB，且把「读状态」开销翻倍；
-        // 而实际被替换的格子通常只有几十~几百个，undo log 的开销与替换数成正比。
-        // 下标按升序写入，查询用二分；y-1 落到「本段」或「上一段」时先查日志，未命中说明该格没被改写，
-        // 直接读实时状态即可（等价于原始状态）。
-        // 位图只覆盖「目标密集」的段；undo log 仍要为所有 enclosed 段维护——稀疏段命中时
-        // 6 面判定可能回落到相邻的密集段（它已被改写），必须能查回原始状态。
-        UndoLog undoLog = profile.requiresFaces() ? new UndoLog() : null;
-        previousUndoLog = undoLog;
-
-        int baseY = sectionIndex << 4;
-        int layerY = Integer.MIN_VALUE;
-        int layerState = -1;
-        boolean sectionChanged = false;
-        int initialBits = section.bitsPerBlock();
-        // 本 section 的候选表（含联合位宽预算筛选），首次替换时惰性构建（无目标的 section 零开销）
-        int[][] sectionTables = null;
-        // 候选表占用预算后的剩余调色板空位（use-block-below × 预算联动用；见 buildSectionTables）
-        int[] freeAfterTables = {Integer.MAX_VALUE};
-
-        // 目标格由建表/收集那一遍遍历给出（升序），这里不再逐格扫描 4096 次。
-        // 命中数通常只有几十~几百，逐格读取方块状态只为 undo log 记录原状态。
-        TargetList sectionTargets = targetLists[sectionIndex];
-        int targetCount = sectionTargets == null ? 0 : sectionTargets.size;
-        for (int targetIndex = 0; targetIndex < targetCount; targetIndex++) {
-          int index = sectionTargets.values[targetIndex];
-          int state = section.getBlockState(index);
-
-          // 绝对 Y：min-y/max-y 过滤与分区伪装表都按世界坐标判定
-          int blockY = 0;
-          if (rangeLimited || bandDriven) {
-            blockY = worldMinY + baseY + (index >> 8 & 15);
-            // min-y/max-y（P0-2）：范围外的方块判定与替换都跳过
-            if (rangeLimited && (blockY < profile.minY || blockY > profile.maxY)) {
-              continue;
-            }
-          }
-
-          // mode=all：所有目标矿一律伪装（不看 6 面遮挡）；mode=enclosed：只伪装 6 面全遮挡的掩埋矿。
-          if (!profile.obfuscateAll || profile.keepExposedTargets.get(state)) {
-            boolean covered = antiColumn != null && antiColumn[sectionIndex] != null
-                ? isFullyOccludedByBitmap(chunk, antiColumn, baseY, index, neighbors)
-                : isFullyOccluded(chunk, sectionIndex, undoLog, previousUndoLogSnapshot, baseY, index, neighbors);
-            if (!covered) {
-              continue;
-            }
-          }
-
-          if (sectionTables == null) {
-            sectionTables = buildSectionTables(section, profile, freeAfterTables);
-          }
-          // 分区伪装表（P0-3）：按「第一个覆盖该高度的 band」取表；无覆盖回落 replacement-weights
-          int table = bandDriven ? bandIndexFor(profile, blockY) : -1;
-          int[] ids;
-          int[] cum;
-          if (table < 0) {
-            ids = sectionTables[0];
-            cum = sectionTables[1];
-          } else {
-            ids = sectionTables[(table + 1) << 1];
-            cum = sectionTables[((table + 1) << 1) | 1];
-          }
-
-          int replacement = -1;
-          if (profile.useBlockBelow) {
-            int below = camouflageFromBelow(chunk, profile, baseY, index);
-            // 预算联动（P0-1 × P2-6a）：下方方块可能不在本 section 调色板内（跨 section 读到的
-            // 状态、或候选表已把空位用满）——此时引入它会新增调色板条目、有升位风险，只有在
-            // 「候选表占用后仍有空位」或「已在调色板内」时才取用，否则退回候选表随机伪装，
-            // 绝不绕过位宽封顶（预算关闭时 freeAfterTables 为最大值，行为与旧版一致）。
-            // 余量必须随每个「调色板外的 below」逐格递减：同一 section 里下方方块各不相同，
-            // 若只做时点检查，多个不同 below 就能无限引入新调色板条目、越预算 grow 升位。
-            if (below >= 0) {
-              if (section.paletteContains(below)) {
-                // 已在调色板内：写入不新增条目，不消耗余量
-                replacement = below;
-              } else if (freeAfterTables[0] > 0) {
-                // 引入一个调色板外的新方块：消耗一个剩余空位；归零后回落候选表（伪装覆盖不减）
-                freeAfterTables[0]--;
-                replacement = below;
-              }
-            }
-          }
-          if (replacement < 0) {
-            if (cum.length == 0 || ids.length == 0) {
-              // 该高度未被任何分区段覆盖、回落表也为空（缺省配置失误）：跳过这一块的伪装，
-              // 而不是让 pick() 以 cum[-1] 抛 AIOOBE——后者会被本方法外层 catch 成整区块 fail-open
-              // （原字节原样放行），等于把这个区块里「本应伪装」的矿全部裸露给透视端。
-              // 红线：宁可少伪装这一块，绝不因异常整块裸露。
-              continue;
-            }
-            if (layerObfuscation) {
-              int y = baseY | (index >> 8 & 15);
-              if (layerY != y) {
-                layerY = y;
-                layerState = pick(ids, cum, random);
-              }
-              replacement = layerState;
-            } else {
-              replacement = pick(ids, cum, random);
-            }
-          }
-
-          if (undoLog != null) {
-            // 记下「被替换前的原状态」，供 6 面判定回查（见 isOccluding）。
-            // 直接复用循环开头读到的 state：此刻 setBlockState 尚未执行，该格仍是原值，
-            // 再调一次 getBlockState 只是重复一次 data.get（整数除法）+ palette.valueFor。
-            // 该路径仅在 enclosed 模式（undoLog != null）且真正替换时才走到，
-            // 但「洞穴」形态单区块可替换近 3000 格，重复读取的量并不小。
-            undoLog.record(index, state);
-          }
-          int[] sectionCounts = targetCounts[sectionIndex];
-          if (sectionCounts != null) {
-            int originalEntry = section.paletteIdFor(state);
-            if (originalEntry >= 0 && originalEntry < sectionCounts.length) {
-              sectionCounts[originalEntry]--;
-            }
-          }
-          section.setBlockState(index, replacement);
-          if (sectionCounts != null) {
-            // 替换条目必须计数，**不论它是不是目标方块**：compactPalette 会裁掉所有引用计数为 0 的
-            // 条目，而伪装方块（石头/深板岩等）几乎都不是目标——若这里跳过计数，一个「原本未被引用、
-            // 只由本次替换引入」的伪装条目就会被当成失效条目裁掉，该格的本地索引重映射到条目 0，
-            // 客户端看到的方块与写入的伪装完全不同（方块错乱/闪）。早前只在 targets 命中时计数，
-            // 正是这条路径的漏洞。
-            int replacementEntry = section.paletteIdFor(replacement);
-            if (replacementEntry >= 0 && replacementEntry < sectionCounts.length) {
-              sectionCounts[replacementEntry]++;
-            }
-          }
-          sectionChanged = true;
-          changed = true;
-
-          if (count == positions.length) {
-            positions = Arrays.copyOf(positions, count << 1);
-          }
-          positions[count++] = index + (baseY << 8);
-        }
-
-        if (sectionChanged) {
+        int before = count;
+        count = rewriteSection(chunk, i, worldMinY, profile, list, random, positions, count);
+        if (count != before) {
           if (sectionBits == null) {
             sectionBits = new int[sectionCount];
             Arrays.fill(sectionBits, -1);
           }
-          // 位宽预算封顶收尾（P0-1）：裁剪引用计数为 0 的失效条目并在可能时降位宽，随后把
-          // 「只剩一种方块」的节降级为单值调色板、把 ≤256 状态的直接调色板降为间接调色板。
-          // 失败分两类：自检发现裁剪改动了方块序列 → 整块放弃改写（按原字节放行）；其余失败只放弃
-          // 体积优化、保留已完成的替换（宁可包体大，不可漏伪装）。
-          if (paletteOptions.widthBudget()) {
-            // 扩容会按格子首次出现的顺序重编索引。即使条目数恰好不变，旧计数也不再适用。
-            int[] counts = targetCounts[sectionIndex];
-            if (counts != null && (initialBits != section.bitsPerBlock() || counts.length != section.paletteSize())) {
-              counts = null;
-            }
-            try {
-              section.compactPalette(paletteOptions.strictVerify(), counts);
-              section.downgradePalette(paletteOptions.strictVerify());
-            } catch (IllegalStateException verificationFailure) {
-              // 自检发现裁剪改变了方块序列：此时 section 已被就地改过，继续编码只会把错方块发给客户端。
-              // 抛出交给外层 fail-open（整块按原字节放行），与 bandwidth.yml 的「不一致即放弃本区块改写」
-              // 承诺一致——宁可这一块不伪装，也不能发出改坏的方块。
-              throw verificationFailure;
-            } catch (RuntimeException pruneFailure) {
-              // 其余裁剪/降级失败（如位宽下界不满足）：保留替换结果原样（可能已 grow），伪装正确性不受影响
-            }
-          }
-          sectionBits[sectionIndex] = section.bitsPerBlock();
+          sectionBits[i] = chunk.getSection(i).bitsPerBlock();
         }
       }
-
-      if (!changed) {
-        // 无改动：直接复用原字节，跳过整次重编码（遮挡数据仍然照常返回：它独立于是否改写过）
+      // 空回落表或窄 direct 段可能没有可表示的候选，实际改写数可以少于 eligible。
+      if (count == 0) {
         return new Result(source, NO_POSITIONS, null, null, occlusion);
       }
-      return new Result(chunk.finalizeOutput(), Arrays.copyOf(positions, count), null, sectionBits,
-          occlusion);
+      return new Result(chunk.finalizeOutput(), count == eligible ? positions : Arrays.copyOf(positions, count),
+          null, sectionBits, occlusion);
     } catch (RuntimeException exception) {
       return new Result(source, NO_POSITIONS, describe(exception), null, null);
     } finally {
@@ -1095,74 +894,125 @@ public final class ObfuscationProcessor {
     }
   }
 
-  /**
-   * 只收集目标格（不建位图）：供「未启用遮挡位图」与「建表失败」两条路径兜底。
-   *
-   * <p>与建表使用同一套「调色板条目 → 是否目标」查表逻辑，因此结果与合并遍历逐格一致；
-   * 已登记的列表（完整）会被跳过，只补未登记的段。
-   */
-  private static void collectTargetsOnly(Chunk chunk, boolean[] sectionCandidates,
-      TargetList[] targetLists, int[][] targetCounts, boolean collectCounts, IntPredicate targetTest) {
-    for (int sectionIndex = 0; sectionIndex < sectionCandidates.length; sectionIndex++) {
-      if (!sectionCandidates[sectionIndex] || targetLists[sectionIndex] != null) {
-        continue;
+  /** 保持段内升序，use-block-below 读到的下方格是已经完成伪装的状态。 */
+  private int rewriteSection(Chunk chunk, int sectionIndex, int worldMinY, WorldProfile profile,
+      TargetList list, Random random, int[] positions, int count) {
+    ChunkSection section = chunk.getSection(sectionIndex);
+    int baseY = sectionIndex << 4;
+    int initialBits = section.bitsPerBlock();
+    int[] counts = list.counts;
+    int free = remainingSlots(section, profile);
+    ReplacementTable[] tables = free < 0 ? filterTables(profile, section) : profile.tables;
+    ReplacementTable table = tables[0];
+    int layerY = -1;
+    int layerState = -1;
+    int before = count;
+    for (int i = 0; i < list.size; i++) {
+      int index = list.values[i];
+      int replacement = -1;
+      if (profile.useBlockBelow) {
+        int below = camouflageFromBelow(chunk, profile, baseY, index);
+        if (below >= 0) {
+          if (section.paletteContains(below)) {
+            replacement = below;
+          } else if (free > 0) {
+            // 只在首次引入表外状态时扣减余量。direct 没有空位，无法表示的 id 必须回退。
+            free--;
+            replacement = below;
+          }
+        }
       }
-      ChunkSection section = chunk.getSection(sectionIndex);
-      if (section == null) {
-        continue;
+      if (replacement < 0) {
+        int y = index >>> 8;
+        if (y != layerY) {
+          layerY = y;
+          layerState = -1;
+          if (tables.length > 1) {
+            table = tables[bandIndexFor(profile, worldMinY + baseY + y) + 1];
+          }
+        }
+        if (table.ids.length == 0 || table.cumulative.length == 0) {
+          continue;
+        }
+        if (!layerObfuscation || layerState < 0) {
+          layerState = pick(table.ids, table.cumulative, random);
+        }
+        replacement = layerState;
       }
-      int[] counts = !collectCounts || section.bitsPerBlock() > 8
-          ? null : new int[section.paletteSize()];
-      TargetList list = new TargetList();
-      section.buildOcclusionAndTargets(null, targetTest, list, counts);
-      targetLists[sectionIndex] = list;
-      if (counts != null && targetCounts != null) {
-        targetCounts[sectionIndex] = counts;
+
+      if (counts != null) {
+        counts[section.paletteIdFor(section.getBlockState(index))]--;
+      }
+      section.setBlockState(index, replacement);
+      if (counts != null) {
+        // grow 会按首次出现顺序重排索引，即便条目数巧合相同也必须放弃旧计数。
+        if (section.bitsPerBlock() != initialBits) {
+          counts = null;
+        } else {
+          // 同位宽只会在尾部追加。每格只写一次，追加项至少有一处引用，
+          // compactPalette 会保留计数表之外的条目，原有条目则继续精确计数。
+          int entry = section.paletteIdFor(replacement);
+          if (entry < counts.length) {
+            counts[entry]++;
+          }
+        }
+      }
+      positions[count++] = (baseY << 8) | index;
+    }
+    if (count != before && paletteOptions.widthBudget()) {
+      try {
+        section.compactPalette(paletteOptions.strictVerify(), counts);
+        section.downgradePalette(paletteOptions.strictVerify());
+      } catch (IllegalStateException verificationFailure) {
+        // 自检失败必须整块回退，不能下发已损坏的方块序列。
+        throw verificationFailure;
+      } catch (RuntimeException pruneFailure) {
+        // 其余裁剪失败只放弃体积优化，保留已经完成的替换。
       }
     }
+    return count;
   }
 
   /**
-   * 建一列「改写前原始几何」的反矿透视觉口径遮挡位图（enclosed 模式 6 面判定用），只为「目标密集」的
-   * 候选段（及其相邻候选段）建。与实体口径位图分开建：两套谓词不同（{@code registry::isOccluding} vs
-   * {@code registry::isEntityOccluding}），不能混用；全伪装模式零调用。
-   *
-   * <p><b>为什么按密度选择</b>：位图位测试单次约 2~5 ns，而「读实时状态 + 调色板换算」在替换数很少时
-   * 更便宜；只有当一个段的目标格足够多、undo log 长到二分查找成为主要成本时，位图才净赚。
-   * 实测洞穴（每段约 256 个目标）收益最大；主世界地下 / 稀疏矿脉（每段几十个）用旧路径更快。
-   *
-   * <p>相邻候选段也建位图：密集段做 y±1 判定时可能落到已被改写的相邻候选段，不能回退读实时状态。
+   * 同步收集目标和可选的实体遮挡列。高度范围只影响伪装，实体遮挡仍需整列原始几何。
+   * 建表中途失败后以空 column 重入时，只补未完成的候选段。
    */
-  private SectionOcclusion[] buildAntiColumn(Chunk chunk, boolean[] sectionCandidates,
-      TargetList[] targetLists) {
-    int sectionCount = chunk.getSectionCount();
-    boolean[] needed = new boolean[sectionCount];
-    for (int sectionIndex = 0; sectionIndex < sectionCount; sectionIndex++) {
-      if (!sectionCandidates[sectionIndex] || targetLists[sectionIndex] == null
-          || targetLists[sectionIndex].size < BITMAP_FACE_MIN_TARGETS) {
+  private void collectSections(Chunk chunk, int worldMinY, WorldProfile profile,
+      TargetList[] targets, SectionOcclusion[] column) {
+    IntPredicate targetTest = profile.targets::get;
+    for (int i = 0; i < targets.length; i++) {
+      if (targets[i] != null) {
         continue;
       }
-      needed[sectionIndex] = true;
-      if (sectionIndex > 0 && sectionCandidates[sectionIndex - 1]) {
-        needed[sectionIndex - 1] = true;
-      }
-      if (sectionIndex + 1 < sectionCount && sectionCandidates[sectionIndex + 1]) {
-        needed[sectionIndex + 1] = true;
-      }
-    }
-    SectionOcclusion[] column = new SectionOcclusion[sectionCount];
-    for (int sectionIndex = 0; sectionIndex < sectionCount; sectionIndex++) {
-      if (!needed[sectionIndex]) {
-        continue;
-      }
-      ChunkSection section = chunk.getSection(sectionIndex);
+      ChunkSection section = chunk.getSection(i);
       if (section == null || section.isEmpty()) {
-        column[sectionIndex] = EmptyOcclusion.INSTANCE;
+        if (column != null) {
+          column[i] = EmptyOcclusion.INSTANCE;
+        }
         continue;
       }
-      column[sectionIndex] = section.buildOcclusionAndTargets(occlusionTable, null, null, null);
+      long base = (long) worldMinY + (i << 4);
+      long first = Math.max(base, profile.minY);
+      long last = Math.min(base + 15, profile.maxY);
+      if (first > last || !section.paletteCouldContain(targetTest)) {
+        if (column != null) {
+          column[i] = section.buildOcclusionAndTargets(entityOcclusionTable, null, null, null);
+        }
+        continue;
+      }
+      // 只有间接调色板需要裁剪。单值段改成其他状态时一定会 grow，旧计数无效。
+      int bits = section.bitsPerBlock();
+      int[] counts = paletteOptions.widthBudget() && bits > 0 && bits <= 8
+          ? new int[section.paletteSize()] : null;
+      TargetList list = new TargetList((int) (first - base) << 8, (int) (last - base + 1) << 8, counts);
+      SectionOcclusion view = section.buildOcclusionAndTargets(
+          column == null ? null : entityOcclusionTable, targetTest, list, counts);
+      // 成功后才登记。若谓词中途抛错，半份列表和计数都不会参与重试。
+      targets[i] = list;
+      if (column != null) {
+        column[i] = view;
+      }
     }
-    return column;
   }
 
   /**
@@ -1176,29 +1026,20 @@ public final class ObfuscationProcessor {
    * 未被解码的区块（如内存/磁盘缓存命中的区块）查不到位图 → 射线按「不遮挡」处理
    * （fail-open：少藏不多藏）。覆盖度须由真机指标观测，属方案已明确接受的权衡。
    *
-   * <p><b>快路径</b>：全空气 section 直接写 {@code null}（同时清掉该段旧条目）；单值调色板段只判一次。
+   * <p>全空气段写入 EmptyOcclusion，保留「已知不遮挡」与缺失数据的区别。
    *
    * <p><b>失败语义</b>：建表失败只意味着少一份遮挡数据（安全方向），绝不允许影响反矿透改写本身；
    * 但<b>绝不允许静默</b>：位图缺失会让显形侧按「缺数据 = 遮挡」永久藏住玩家眼前的矿，且失败结果
    * 不进缓存（每次重发都要重算），因此失败会计入 {@link RewriteStats#occlusionCaptureFailures}
    * 并打一次限流中文提示。
    */
-  private Prepared captureOcclusion(Chunk chunk, String worldName, int chunkX, int chunkZ,
-      int worldMinY, long[] packetThreadStamps, boolean[] sectionCandidates,
-      TargetList[] targetLists, int[][] targetCounts, WorldProfile profile) {
+  private byte[] captureOcclusion(Chunk chunk, String worldName, int chunkX, int chunkZ,
+      int worldMinY, long[] packetThreadStamps, TargetList[] targets, WorldProfile profile) {
     OcclusionStores stores = this.occlusionStores;
     int sectionCount = chunk.getSectionCount();
-    IntPredicate targetTest = profile.targets::get;
     if (stores == null) {
-      // 未启用遮挡位图：仍要在一遍遍历里收集目标（替代旧实现的逐格扫描），只是不建位图。
-      collectTargetsOnly(chunk, sectionCandidates, targetLists, targetCounts,
-          paletteOptions.widthBudget(), targetTest);
-      if (!profile.requiresFaces()) {
-        return new Prepared(null, null);
-      }
-      // enclosed：目标收集完成后再按密度决定哪些段建「改写前几何」位图。
-      SectionOcclusion[] anti = buildAntiColumn(chunk, sectionCandidates, targetLists);
-      return new Prepared(null, anti);
+      collectSections(chunk, worldMinY, profile, targets, null);
+      return null;
     }
     RewriteStats statsRef = this.stats;
     try {
@@ -1207,9 +1048,8 @@ public final class ObfuscationProcessor {
       if (store == null || store.isClosed()) {
         // 世界已卸载：本趟建表作废（closed 会丢弃所有写入），等新世界的区块重新发布；
         // 返回 null = 「本次没有遮挡负载」，但不影响反矿透改写——目标仍要收集，否则整块会被跳过。
-        collectTargetsOnly(chunk, sectionCandidates, targetLists, targetCounts,
-            paletteOptions.widthBudget(), targetTest);
-        return new Prepared(null, null);
+        collectSections(chunk, worldMinY, profile, targets, null);
+        return null;
       }
       // 补丁戳快照优先用「持包线程」取的那份（见 capturePatchStamps）：它的窗口起点最早，
       // 只覆盖「封包生成 → 持包」的亚毫秒级；缺失或长度不符时才退回本线程现取（旧行为，窗口更长）。
@@ -1218,33 +1058,7 @@ public final class ObfuscationProcessor {
           ? packetThreadStamps
           : store.patchStamps(chunkX, minSectionY, chunkZ, sectionCount);
       SectionOcclusion[] column = new SectionOcclusion[sectionCount];
-      for (int sectionIndex = 0; sectionIndex < sectionCount; sectionIndex++) {
-        ChunkSection section = chunk.getSection(sectionIndex);
-        if (section == null || section.isEmpty()) {
-          // 「已知全不遮挡」而非 null：区分开「该段确实没遮挡方块」与「没有该段的数据」
-          column[sectionIndex] = EmptyOcclusion.INSTANCE;
-          continue;
-        }
-        // 建表与目标收集合并成同一遍遍历：候选段同时建位图 + 收集命中格，
-        // 非候选段只建位图（其中的全空/全实心段由调色板级快路径直接返回，零 4096 遍历）。
-        TargetList list = null;
-        int[] counts = null;
-        if (sectionCandidates[sectionIndex]) {
-          list = new TargetList();
-          counts = !paletteOptions.widthBudget() || section.bitsPerBlock() > 8
-              ? null : new int[section.paletteSize()];
-        }
-        SectionOcclusion view = section.buildOcclusionAndTargets(entityOcclusionTable,
-            list == null ? null : targetTest, list, counts);
-        if (list != null) {
-          // 成功后才登记：异常路径下未登记的段由 catch 统一补收集，避免「半份目标列表」被改写循环当成全部命中
-          targetLists[sectionIndex] = list;
-          if (counts != null) {
-            targetCounts[sectionIndex] = counts;
-          }
-        }
-        column[sectionIndex] = view;
-      }
+      collectSections(chunk, worldMinY, profile, targets, column);
       // 先编码、后发布：encode 用普通数组读遍历位图字，而 restoreColumn 一旦执行，这批位图就对
       // 封包线程的方块补丁（setBlockOccluding，opaque 写）可见——两者对同一 long[] 构成数据竞争，
       // 且会把「发布瞬间之后才落下的补丁」漏在编码结果外（该结果会随磁盘缓存持久化，日后回灌
@@ -1256,12 +1070,7 @@ public final class ObfuscationProcessor {
         // 跳过段数持续偏高 = 建表期间方块变更很频繁（补丁被保住，方向安全，但说明发布窗口值得关注）
         statsRef.occlusionPublishSkipped.add(skipped);
       }
-      // enclosed 模式再建一份「反矿透视觉口径」的位图列（实体位图口径不同，不能混用）：
-      // 它只用于 6 面判定，反映改写前几何；全伪装模式完全不需要。
-      SectionOcclusion[] anti = profile.requiresFaces()
-          ? buildAntiColumn(chunk, sectionCandidates, targetLists) : null;
-      // 同时返回编码后的负载：调用方把它随改写结果一并缓存，使缓存命中路径也能恢复遮挡数据
-      return new Prepared(payload, anti);
+      return payload;
     } catch (RuntimeException | LinkageError failure) {
       // 建表失败不影响反矿透改写（fail-open），但必须留痕（见方法注释的「失败语义」）：
       // 只吞 RuntimeException 与 LinkageError（类/链接层面的不兼容），不吞 OOM 等真正的 Error。
@@ -1269,8 +1078,7 @@ public final class ObfuscationProcessor {
       // 当作「无目标」跳过，矿原样下发给透视端（比没有位图严重得多）。
       // 补收集再失败就放弃整个区块（上抛由 rewrite 兜底为原字节）：宁可本区块不改写，也不能漏矿。
       try {
-        collectTargetsOnly(chunk, sectionCandidates, targetLists, targetCounts,
-            paletteOptions.widthBudget(), targetTest);
+        collectSections(chunk, worldMinY, profile, targets, null);
       } catch (RuntimeException | LinkageError fallbackFailure) {
         throw new IllegalStateException("遮挡建表失败后目标收集仍失败，放弃本区块改写", fallbackFailure);
       }
@@ -1282,7 +1090,7 @@ public final class ObfuscationProcessor {
             + "玩家挖到的矿可能一直显示假方块；且失败结果不进缓存、每次重发都会重算）。"
             + "本条只提示一次，此后请以 /mikuxraynet status 的「遮挡建表失败」计数为准", failure);
       }
-      return new Prepared(null, null);
+      return null;
     }
   }
 
@@ -1338,34 +1146,43 @@ public final class ObfuscationProcessor {
   }
 
   /**
-   * section 级预筛（封包侧判空）：标出「这个 section 可能需要处理」的位置。
-   *
-   * <p>三个条件都成立才算候选：section 存在（未在缓冲区内省略）、非全空气（封包头
-   * {@code blockCount == 0}）、且本段调色板里存在目标方块状态（{@link ChunkSection#paletteCouldContain}）。
-   * 前两条是原有的短路，第三条把「整段没有目标方块」的 section 一并跳过——那些段逐格扫 4096 次也不会命中。
-   *
-   * <p>预筛刻意放在逐格循环<b>之外</b>一次性完成、循环内只读布尔数组：在热循环头部引入接口调用
-   * （{@code profile.targets::get}）会拖累逐格扫描的优化程度，实测让「每段都含目标」的形态从
-   * 0.34 ms/区块 涨到 0.76 ms/区块（输出字节与替换数完全一致，属纯粹的编译质量退化）。
+   * 全列尚未写入，所有面都能读到原始状态。按原顺序就地压紧列表，避免额外的整段快照和改写日志。
+   * 密集段只为自己建位图，跨段面直接查邻段原方块。实体位图可能已被补丁更新，且不含伪装覆盖规则。
    */
-  private static boolean[] selectCandidateSections(Chunk chunk, WorldProfile profile) {
-    int sectionCount = chunk.getSectionCount();
-    boolean[] candidates = new boolean[sectionCount];
-    for (int sectionIndex = 0; sectionIndex < sectionCount; sectionIndex++) {
-      ChunkSection section = chunk.getSection(sectionIndex);
-      candidates[sectionIndex] = section != null
-          && !section.isEmpty()
-          && section.paletteCouldContain(profile.targets::get);
+  private int selectCoveredTargets(Chunk chunk, TargetList[] targets, WorldProfile profile,
+      NeighborEdges neighbors) {
+    int total = 0;
+    boolean checkFaces = profile.requiresFaces();
+    for (int i = 0; i < targets.length; i++) {
+      TargetList list = targets[i];
+      if (list == null || list.size == 0) {
+        continue;
+      }
+      if (checkFaces) {
+        ChunkSection section = chunk.getSection(i);
+        SectionOcclusion view = null;
+        int kept = 0;
+        for (int j = 0; j < list.size; j++) {
+          int index = list.values[j];
+          if (!profile.obfuscateAll || profile.keepExposedTargets.get(section.getBlockState(index))) {
+            if (view == null && list.size >= BITMAP_FACE_MIN_TARGETS) {
+              view = section.buildOcclusionAndTargets(occlusionTable, null, null, null);
+            }
+            if (!isFullyOccluded(chunk, i, view, index, neighbors)) {
+              continue;
+            }
+          }
+          list.values[kept++] = index;
+        }
+        list.size = kept;
+      }
+      total += list.size;
     }
-    return candidates;
+    return total;
   }
 
   /**
-   * 该（世界名, 维度）下的改写是否需要邻块贴边快照。
-   *
-   * <p>{@code mode=all} 的档案在 {@link #rewrite} 里<b>不做任何遮挡判定</b>（所有目标方块一律伪装，
-   * 由邻近显形还原），邻块数据一位都用不到；据此调用方可以连「抓取贴边快照」都省掉——
-   * 那是一次<em>在主线程 / Folia 区域线程</em>上逐格读世界的操作。{@code mode=enclosed} 时才需要。
+   * 仅在生效档案需要六面判定时抓邻块快照，包括 enclosed 模式及 all 模式中需保留露面的矿物。
    *
    * <p>档案在启动期固化（{@code mode} 与隐藏方块表一样不在热重载范围内），因此本判定是稳定的。
    *
@@ -1377,163 +1194,62 @@ public final class ObfuscationProcessor {
     return profile.active() && profile.requiresFaces();
   }
 
-  /**
-   * 取「世界名 + 维度」对应的改写档案（解析优先级：world-overrides &gt; dimensions.&lt;维度&gt;）。
-   *
-   * <p>无覆盖段（或测试构造）直接返回维度档案（O(1)，零分配）；有覆盖段时按世界名在<b>该维度的缓存表</b>
-   * 里解析一次并缓存（稳态 O(1)，热路径零新增分配）。
-   */
   private WorldProfile profileFor(String worldName, AntiXrayConfig.Dimension dimension) {
-    int dimensionIndex = dimension.ordinal();
-    if (overrideProfiles.length == 0 || worldName == null || config == null) {
-      return dimensionProfiles[dimensionIndex];
-    }
-    ConcurrentHashMap<String, WorldProfile> cache = overrideCache[dimensionIndex];
-    WorldProfile matched = cache.get(worldName);
-    if (matched == null) {
-      int index = config.matchOverride(worldName);
-      matched = index < 0 ? NO_OVERRIDE : overrideProfiles[index][dimensionIndex];
-      // 上界保护（见 OVERRIDE_CACHE_MAX）：超限整体清空，只让下一次多解析一遍字符串，不影响正确性
-      if (cache.size() >= OVERRIDE_CACHE_MAX) {
-        cache.clear();
-      }
-      cache.put(worldName, matched);
-    }
-    return matched == NO_OVERRIDE ? dimensionProfiles[dimensionIndex] : matched;
+    int d = dimension.ordinal();
+    // 名称索引由配置持有。未命中和显式空档案必须区分，后者禁用该世界。
+    int index = config == null || overrideProfiles.length == 0 || worldName == null
+        ? -1 : config.matchOverride(worldName);
+    return index < 0 ? dimensionProfiles[d] : overrideProfiles[index][d];
   }
 
   /**
-   * 为单个 section 构建候选表（下标布局：{@code 0/1 = 回落表，2/3 = band 0，4/5 = band 1 …}），
-   * 并做「位宽预算」联合筛选（P0-1）。
-   *
-   * <p>联合口径：统计<b>所有表合计</b>将引入的「不在调色板内」的不同新状态数（同一状态出现在
-   * 多个表只算一次），超出当前剩余容量（{@code (1 << bitsPerBlock) − 调色板条目数}）即为超预算。
-   * 超预算时各表只保留已在调色板内的候选（保持声明顺序与相对权重）；某表剔除后为空则保留原表
-   * （逃生口：调色板内完全无候选才允许 grow）。预算关闭或预算充足时直接共享 profile 预构建表
-   * （表本身不拷贝，仅分配一次候选表容器数组）。候选总量为个位数～几十，O(n²) 去重代价可忽略。
-   *
-   * @param freeAfterOut 单元素输出：候选表占用预算后的剩余调色板空位（供 use-block-below
-   *                     判断「下方方块不在调色板内时还能否无升位写入」；预算关闭时为最大值）
+   * 扣除所有表合计引入的新状态后，留给下方取材的空位。负值表示需要逐表过滤。
+   * 直接格式不能 grow，即使关闭位宽预算也必须以声明位宽过滤，否则写入会截断状态 id。
    */
-  private int[][] buildSectionTables(ChunkSection section, WorldProfile profile, int[] freeAfterOut) {
-    int bandCount = profile.bandIds.length;
-    int[][] out = new int[(bandCount + 1) << 1][];
-    boolean direct = section.bitsPerBlock() > 8;
-    // 预算关闭只表示「不做体积优化」，不等于「允许写放不进声明位宽的候选」。直接调色板没有条目表，
-    // 放不下的 id 会被位打包按声明的位宽掩码截断成另一个方块（9 位下 600 → 88），所以它必须照样过滤。
-    if (!paletteOptions.widthBudget() && !direct) {
-      sharePrebuiltTables(out, profile);
-      freeAfterOut[0] = Integer.MAX_VALUE;
-      return out;
+  private int remainingSlots(ChunkSection section, WorldProfile profile) {
+    int bits = section.bitsPerBlock();
+    if (bits <= 8 && !paletteOptions.widthBudget()) {
+      return Integer.MAX_VALUE;
     }
-
-    int total = profile.replacementIds.length;
-    for (int[] ids : profile.bandIds) {
-      total += ids.length;
-    }
-    boolean overBudget = false;
-    int free = 0;
-    int distinctNew = 0;
-    // 直接调色板（位宽 >8）没有条目表，「条目数」不构成限制；但它的**可表示范围由声明位宽决定**
-    // （服务端会按调色板规模下发较窄的位宽，如 9 位 = 0..511）。放不下的候选若直接写进
-    // ChunkSection#setBlockState，会被位打包掩码静默截断成另一个方块——正是本次要杜绝的截断类缺陷。
-    // 因此 direct 的「预算」按「放不下的候选个数」计：只要有一个放不下就走 filterTable 剔除
-    // （paletteContains 对 direct 已按声明位宽如实回答），绝不截断。
-    //
-    // 另注意 1 << 32 在 Java 里按 32 取模等于 1，故 direct 分支不得用移位算容量。
-    if (total > 0) {
-      int[] all = new int[total];
-      int filled = 0;
-      filled = appendAll(all, filled, profile.replacementIds);
-      for (int[] ids : profile.bandIds) {
-        filled = appendAll(all, filled, ids);
+    int free = bits > 8 ? 0 : (1 << bits) - section.paletteSize();
+    for (int id : profile.distinctReplacements) {
+      if (!section.paletteContains(id) && --free < 0) {
+        break;
       }
-      free = direct ? Integer.MAX_VALUE : (1 << section.bitsPerBlock()) - section.paletteSize();
-      for (int i = 0; i < filled; i++) {
-        if (section.paletteContains(all[i])) {
-          continue;
+    }
+    return free;
+  }
+
+  /** 只复制发生变化的表，避免污染同一档案的其它段或并发改写。 */
+  private static ReplacementTable[] filterTables(WorldProfile profile, ChunkSection section) {
+    ReplacementTable[] tables = profile.tables;
+    for (int i = 0; i < tables.length; i++) {
+      ReplacementTable filtered = filterTable(tables[i], section);
+      if (filtered != tables[i]) {
+        if (tables == profile.tables) {
+          tables = tables.clone();
         }
-        boolean duplicate = false;
-        for (int j = 0; j < i; j++) {
-          if (all[j] == all[i]) {
-            duplicate = true;
-            break;
-          }
-        }
-        if (!duplicate) {
-          distinctNew++;
-        }
+        tables[i] = filtered;
       }
-      // direct：distinctNew 即「放不下的候选数」，只要非 0 就必须过滤（free 是 MAX_VALUE，不能靠它判）
-      overBudget = direct ? distinctNew > 0 : distinctNew > free;
     }
-
-    if (!overBudget) {
-      // 预算充足：调色板装得下所有新状态，共享预构建表即可
-      sharePrebuiltTables(out, profile);
-      // 直接调色板没有「剩余条目」概念、也不能 grow：能表示的 id 已由 paletteContains 判过，
-      // 放不下的必须由 use-block-below 的回退分支挡住，故余量恒为 0（否则会把放不下的
-      // 下方方块写进位打包数据、被掩码截断成另一个方块）。
-      freeAfterOut[0] = direct ? 0 : Math.max(0, free - distinctNew);
-      return out;
-    }
-
-    // 超预算：逐表剔除不在调色板内的候选；剔除后为空的表保留原表（逃生口，允许 grow）
-    freeAfterOut[0] = 0;
-    int[][] fallback = filterTable(profile.replacementIds, profile.replacementCum, section);
-    out[0] = fallback[0];
-    out[1] = fallback[1];
-    for (int b = 0; b < bandCount; b++) {
-      int[][] filtered = filterTable(profile.bandIds[b], profile.bandCum[b], section);
-      out[(b + 1) << 1] = filtered[0];
-      out[((b + 1) << 1) | 1] = filtered[1];
-    }
-    return out;
+    return tables;
   }
 
-  /** 把 profile 预构建的回落表与各 band 表直接共享进输出数组（零拷贝）。 */
-  private static void sharePrebuiltTables(int[][] out, WorldProfile profile) {
-    out[0] = profile.replacementIds;
-    out[1] = profile.replacementCum;
-    for (int b = 0; b < profile.bandIds.length; b++) {
-      out[(b + 1) << 1] = profile.bandIds[b];
-      out[((b + 1) << 1) | 1] = profile.bandCum[b];
-    }
-  }
-
-  /** 把 ids 追加到 all 的 {@code from} 位置，返回新的写游标。 */
-  private static int appendAll(int[] all, int from, int[] ids) {
-    for (int id : ids) {
-      all[from++] = id;
-    }
-    return from;
-  }
-
-  /**
-   * 剔除表中「本段表示不了」的候选（保持声明顺序与相对权重）。
-   *
-   * <p>「表示不了」对间接调色板是「不在条目表内」，对直接调色板是「超出声明位宽」。
-   *
-   * @return 筛选后的 {@code {ids, cum}}；全被剔除时间接调色板原样返回（逃生口：允许 grow），
-   *         直接调色板返回空表（不能 grow，保留原表会让 id 被掩码截断）
-   */
-  private static int[][] filterTable(int[] ids, int[] cum, ChunkSection section) {
-    // 间接调色板剔空时可「保留原表」作逃生口——写入会触发 ChunkSection#grow 升位，语义仍正确；
-    // 直接调色板不能升位（id 即状态 id），保留原表只会把放不下的 id 写进位打包数据、
-    // 被掩码静默截断成另一个方块。故 direct 剔空即返回空表，由改写循环跳过这一格。
-    boolean direct = section.bitsPerBlock() > 8;
+  private static ReplacementTable filterTable(ReplacementTable table, ChunkSection section) {
+    int[] ids = table.ids;
+    int[] cum = table.cumulative;
     int kept = 0;
     for (int id : ids) {
       if (section.paletteContains(id)) {
         kept++;
       }
     }
-    if (kept == 0) {
-      // 全被剔除：间接调色板保留原表（允许 grow 逃生）；直接调色板返回空表（绝不让截断发生）
-      return direct ? new int[][] {new int[0], new int[0]} : new int[][] {ids, cum};
-    }
     if (kept == ids.length) {
-      return new int[][] {ids, cum};
+      return table;
+    }
+    if (kept == 0) {
+      // 间接调色板没有可用候选时允许 grow；direct 只能跳过该格。
+      return section.bitsPerBlock() > 8 ? ReplacementTable.EMPTY : table;
     }
     int[] outIds = new int[kept];
     int[] outCum = new int[kept];
@@ -1543,11 +1259,17 @@ public final class ObfuscationProcessor {
       if (section.paletteContains(ids[i])) {
         running += cum[i] - (i == 0 ? 0 : cum[i - 1]);
         outIds[n] = ids[i];
-        outCum[n] = running;
-        n++;
+        outCum[n++] = running;
       }
     }
-    return new int[][] {outIds, outCum};
+    if (running == 0) {
+      // 饱和前缀被全部过滤时，剩余正权重已无法从相邻累计值恢复。
+      // 在可表示候选中等权抽取，避免 nextInt(0) 导致整区块放行。
+      for (int i = 0; i < kept; i++) {
+        outCum[i] = i + 1;
+      }
+    }
+    return new ReplacementTable(outIds, outCum);
   }
 
   /**
@@ -1661,167 +1383,34 @@ public final class ObfuscationProcessor {
         : throwable.getClass().getSimpleName() + ": " + message;
   }
 
-  /**
-   * 6 面正交遮挡判定（enclosed 模式）。
-   *
-   * <p>遮挡来自<b>统一视觉口径</b>：使用注入的 {@code occlusionTable}（{@code registry::isOccluding}），
-   * 而该表已由 {@code OcclusionRules} 把岩浆并入遮挡（岩浆视觉不透明、服务端 {@code isOccluding}=false）。
-   * 因此下界残骸若上方是岩浆，会在此被判为「六面全遮挡」而正常伪装——不再需要单独的岩浆覆盖规则。
-   *
-   * @param baseY 该 section 的起始 Y（区块内相对坐标）
-   * @param index 该 section 内的元素序号（{@code y << 8 | z << 4 | x}）
-   */
-  private boolean isFullyOccluded(Chunk chunk, int sectionIndex, UndoLog currentLog,
-      UndoLog previousLog, int baseY, int index, NeighborEdges neighbors) {
-    int x = index & 15;
-    int z = index >> 4 & 15;
-    int y = baseY | (index >> 8 & 15);
-
-    boolean above = isOccluding(chunk, sectionIndex, currentLog, previousLog, y + 1, x, z, neighbors);
-    return above
-        && isOccluding(chunk, sectionIndex, currentLog, previousLog, y - 1, x, z, neighbors)
-        && isOccluding(chunk, sectionIndex, currentLog, previousLog, y, x + 1, z, neighbors)
-        && isOccluding(chunk, sectionIndex, currentLog, previousLog, y, x - 1, z, neighbors)
-        && isOccluding(chunk, sectionIndex, currentLog, previousLog, y, x, z + 1, neighbors)
-        && isOccluding(chunk, sectionIndex, currentLog, previousLog, y, x, z - 1, neighbors);
-  }
-
-  /**
-   * 用「改写前几何」位图做 6 面判定：每个面 O(1) 位测试，不再读方块状态、也不再查 undo log。
-   *
-   * <p>与 {@link #isFullyOccluded} 逐面语义一致：世界上下界之外视为未遮挡；越出本区块改查邻块
-   * 贴边快照；区块内直接读该段位图（位图在改写之前构建，等于「原始状态」）。
-   */
-  private boolean isFullyOccludedByBitmap(Chunk chunk, SectionOcclusion[] column, int baseY,
+  /** 六面只查改写前的方块。y 为区块内相对高度，世界上下界之外始终暴露。 */
+  private boolean isFullyOccluded(Chunk chunk, int sectionIndex, SectionOcclusion view,
       int index, NeighborEdges neighbors) {
     int x = index & 15;
-    int z = index >> 4 & 15;
-    int y = baseY | (index >> 8 & 15);
-    return occludingAtBitmap(chunk, column, y + 1, x, z, neighbors)
-        && occludingAtBitmap(chunk, column, y - 1, x, z, neighbors)
-        && occludingAtBitmap(chunk, column, y, x + 1, z, neighbors)
-        && occludingAtBitmap(chunk, column, y, x - 1, z, neighbors)
-        && occludingAtBitmap(chunk, column, y, x, z + 1, neighbors)
-        && occludingAtBitmap(chunk, column, y, x, z - 1, neighbors);
+    int z = index >>> 4 & 15;
+    int y = (sectionIndex << 4) | (index >>> 8);
+    return isOccluding(chunk, sectionIndex, view, y + 1, x, z, neighbors)
+        && isOccluding(chunk, sectionIndex, view, y - 1, x, z, neighbors)
+        && isOccluding(chunk, sectionIndex, view, y, x + 1, z, neighbors)
+        && isOccluding(chunk, sectionIndex, view, y, x - 1, z, neighbors)
+        && isOccluding(chunk, sectionIndex, view, y, x, z + 1, neighbors)
+        && isOccluding(chunk, sectionIndex, view, y, x, z - 1, neighbors);
   }
 
-  /**
-   * 位图版单面判定：有原始几何位图就用位测试；非候选段（不会被改写）回退读实时状态——
-   * 两者都等价于「改写前的状态」。越界/跨区块沿用旧路径的边界语义。
-   */
-  private boolean occludingAtBitmap(Chunk chunk, SectionOcclusion[] column, int y, int x, int z,
-      NeighborEdges neighbors) {
-    if (y < 0) {
-      return false;
-    }
+  private boolean isOccluding(Chunk chunk, int currentSection, SectionOcclusion view,
+      int y, int x, int z, NeighborEdges neighbors) {
     int sectionIndex = y >> 4;
-    if (sectionIndex >= column.length) {
+    if (sectionIndex < 0 || sectionIndex >= chunk.getSectionCount()) {
       return false;
     }
-    if (x >= 0 && x <= 15 && z >= 0 && z <= 15) {
-      SectionOcclusion view = column[sectionIndex];
-      if (view != null) {
-        return view.isOccluding(x, y & 15, z);
-      }
-      ChunkSection section = chunk.getSection(sectionIndex);
-      if (section == null) {
-        return false;
-      }
-      return occlusionTable.test(section.getBlockState((y & 15) << 8 | z << 4 | x));
+    if (x < 0 || x > 15 || z < 0 || z > 15) {
+      return neighborOccluding(neighbors, x, y, z);
     }
-    return neighborOccluding(neighbors, x, y, z);
-  }
-
-  /**
-   * 一个 section 的「改写日志」：只记录本趟被替换的格子（下标 → 改写前的方块状态）。
-   *
-   * <p><b>为什么不是整段快照</b>：enclosed 模式的 6 面判定需要「改写前的状态」，而整段快照要拷 4096 格
-   * （每候选段 16 KB、单区块峰值可达 384 KB），且把每格的读状态开销翻倍。实际被替换的格子通常只有
-   * 几十到几百个，因此改为只记被改写的那几格：内存与替换数成正比，查询一次二分。
-   *
-   * <p>下标按升序写入（改写循环本身就是 index 升序），因此可用二分查找；未命中即表示该格未被改写，
-   * 调用方直接读实时状态即可（等价于原始状态）。
-   *
-   * <p>线程封闭：只在单个区块的改写流程内使用，不跨线程。
-   */
-  private static final class UndoLog {
-
-    private int[] indices = new int[16];
-    private int[] states = new int[16];
-    private int size;
-
-    /** 记录「下标 {@code index} 处改写前的状态」；同一格只记第一次（后续改写是连锁，不影响判定）。 */
-    void record(int index, int originalState) {
-      if (size > 0 && indices[size - 1] == index) {
-        return; // 同格重复写：保留最早的原始状态
-      }
-      if (size == indices.length) {
-        int grown = size << 1;
-        indices = java.util.Arrays.copyOf(indices, grown);
-        states = java.util.Arrays.copyOf(states, grown);
-      }
-      indices[size] = index;
-      states[size] = originalState;
-      size++;
+    if (view != null && currentSection == sectionIndex) {
+      return view.isOccludingLocal(x, y & 15, z);
     }
-
-    /** 返回该下标改写前的状态；未被记录（未改写）返回 {@code -1}。 */
-    int originalOf(int index) {
-      int low = 0;
-      int high = size - 1;
-      while (low <= high) {
-        int mid = (low + high) >>> 1;
-        int value = indices[mid];
-        if (value < index) {
-          low = mid + 1;
-        } else if (value > index) {
-          high = mid - 1;
-        } else {
-          return states[mid];
-        }
-      }
-      return -1;
-    }
-  }
-
-  /** 区块内相对坐标处的方块是否遮挡；越出世界上下界视为未遮挡，越出本区块改查邻块贴边快照。 */
-  private boolean isOccluding(Chunk chunk, int currentSectionIndex, UndoLog currentLog,
-      UndoLog previousLog, int y, int x, int z, NeighborEdges neighbors) {
-    if (y < 0) {
-      return false;
-    }
-
-    int sectionIndex = y >> 4;
-    if (sectionIndex >= chunk.getSectionCount()) {
-      return false;
-    }
-
-    if (x >= 0 && x <= 15 && z >= 0 && z <= 15) {
-      int localIndex = (y & 15) << 8 | z << 4 | x;
-      // 本段与「上一段」必须查「改写日志」：
-      //  · 本段：y-1 / x-1 / z-1 三面可能已被本趟替换成伪装方块；
-      //  · 上一段：y-1 跨段时落到那里，而循环按 sectionIndex 升序推进 —— 它已经改写完了。
-      // 下一段（y+1 跨段）尚未开始改写，读实时状态即等于原始状态。
-      // 日志里没有该格 ⇒ 该格未被改写 ⇒ 实时状态就是原始状态（下面直接读）。
-      if (sectionIndex == currentSectionIndex && currentLog != null) {
-        int original = currentLog.originalOf(localIndex);
-        if (original >= 0) {
-          return occlusionTable.test(original);
-        }
-      } else if (sectionIndex == currentSectionIndex - 1 && previousLog != null) {
-        int original = previousLog.originalOf(localIndex);
-        if (original >= 0) {
-          return occlusionTable.test(original);
-        }
-      }
-      ChunkSection section = chunk.getSection(sectionIndex);
-      if (section == null) {
-        return false;
-      }
-      return occlusionTable.test(section.getBlockState(localIndex));
-    }
-
-    return neighborOccluding(neighbors, x, y, z);
+    ChunkSection section = chunk.getSection(sectionIndex);
+    return section != null && occlusionTable.test(section.getBlockState(SectionOcclusion.packLocal(x, y, z)));
   }
 
   /** 越出本区块的相邻方块是否遮挡；邻块快照缺失时按配置策略处理。 */
@@ -1868,7 +1457,7 @@ public final class ObfuscationProcessor {
    *
    * <p><b>与位宽预算的关系</b>：下方方块状态可能不在本 section 调色板内（跨 section 读取）——
    * 引入它会新增调色板条目、有升位风险，是否放行由调用方按「候选表占用后的剩余空位」判定
-   * （见 rewrite 循环），本方法只负责取值与可用性过滤。
+   * （见 rewriteSection 循环），本方法只负责取值与可用性过滤。
    *
    * <p><b>可用性</b>：下方为空气/流体（无 section、越出世界下界同理）时不可用——
    * 用 {@code belowUsable} 过滤器判定（未提供时退回遮挡表判定，同样排除空气与流体）。

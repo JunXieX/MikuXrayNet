@@ -4,7 +4,6 @@ import com.comphenix.protocol.PacketType;
 import com.comphenix.protocol.ProtocolManager;
 import com.comphenix.protocol.events.ListenerPriority;
 import com.comphenix.protocol.events.PacketAdapter;
-import com.comphenix.protocol.events.PacketContainer;
 import com.comphenix.protocol.events.PacketEvent;
 import com.destroystokyo.paper.event.entity.EntityAddToWorldEvent;
 import com.destroystokyo.paper.event.entity.EntityRemoveFromWorldEvent;
@@ -114,22 +113,41 @@ public final class EntityPacketFilter extends PacketAdapter implements Listener 
   /** 「位移字段形态不符」只告警一次（CAS 抢占）：它是「服务端/ProtocolLib 改了包布局」的信号，必须可见但不刷屏。 */
   private final AtomicBoolean shapeWarned = new AtomicBoolean();
 
-  /**
-   * 实体类型索引：<b>世界名 → (entityId → 白名单类型键)</b>。
-   *
-   * <p><b>为什么必须带世界维度</b>：Java 版的 entityId 是<b>每个世界各自计数</b>的（每个世界从 1 开始
-   * 分配），因此主世界 id=5 与下界 id=5 是两个完全不同的实体。旧实现只用 entityId 作键，跨世界必然
-   * 撞号：白名单实体（盔甲架、展示实体等）在 A 世界登记后，B 世界同号的普通实体会被误判成白名单而放行
-   * （少省带宽），反之 B 世界的白名单实体会被误判成普通实体、其零位移包被取消（客户端位置不同步）。
-   * 两级索引让不同世界的 id 互不干扰；每级都是无锁并发容器，热路径只是两次哈希查找、零分配。
-   *
-   * <p><b>为什么外层条目必须随世界卸载清理</b>：实体事件与兜底重建都只触碰<b>当前已加载</b>的世界
-   * （{@code Bukkit.getWorlds()}），世界一旦卸载，它对应的外层条目就再没有任何读者与写者——若不在卸载时
-   * 摘除，它会连同内层表永久驻留在堆上。动态创建/卸载世界的服务器（模板世界、小游戏房间、副本）每卸载
-   * 一次就沉淀一份，内存随「历史世界总数」无界增长；摘除后外层大小恒等于当前已加载世界数。
-   * 清理本身只是一次 {@link ConcurrentHashMap#remove(Object)}，与封包线程的读取天然并发安全。
-   */
-  private final Map<String, Map<Integer, String>> entityTypeIndex = new ConcurrentHashMap<>();
+  /** 白名单在本次启用期间不变。只索引命中的实体 id，发送时不重复查询类型键。 */
+  private final WhitelistIndex entityTypeIndex = new WhitelistIndex();
+  private volatile boolean stopping;
+
+  static final class WhitelistIndex {
+    private final Map<String, Set<Integer>> worlds = new ConcurrentHashMap<>();
+
+    Set<Integer> entries(String worldName) {
+      return worlds.get(worldName);
+    }
+
+    Set<Integer> ensureEntries(String worldName) {
+      return worlds.computeIfAbsent(worldName, ignored -> ConcurrentHashMap.newKeySet());
+    }
+
+    boolean contains(String worldName, int id) {
+      Set<Integer> ids = entries(worldName);
+      return ids != null && ids.contains(id);
+    }
+
+    void remove(String worldName, int id) {
+      Set<Integer> ids = entries(worldName);
+      if (ids != null) {
+        ids.remove(id);
+      }
+    }
+
+    void unload(String worldName) {
+      worlds.remove(worldName);
+    }
+
+    void clear() {
+      worlds.clear();
+    }
+  }
   private ScheduledTask indexTask;
 
   /**
@@ -201,7 +219,7 @@ public final class EntityPacketFilter extends PacketAdapter implements Listener 
     }
     // 封包监听必须<b>最后</b>注册：白名单判定依赖上面建好的类型索引，而全量建索引在大服上要遍历
     // 所有世界的已加载区块（数百毫秒级）。若先行注册，封包线程会在索引仍为空时就开始判定——
-    // isWhitelisted 恒为 false，于是白名单本想豁免的实体（盔甲架 / 展示实体等）在该窗口内
+    // 白名单判定恒为 false，于是白名单本想豁免的实体（盔甲架 / 展示实体等）在该窗口内
     // 会被误取消零位移包。先建索引、后开闸，窗口即不复存在。
     protocolManager.addPacketListener(this);
     plugin.getLogger().fine("带宽模块已启用：零位移实体包取消（白名单 " + whitelist.size() + " 项）");
@@ -209,6 +227,7 @@ public final class EntityPacketFilter extends PacketAdapter implements Listener 
 
   /** 注销监听器与索引任务。 */
   public void stop() {
+    stopping = true;
     if (indexTask != null) {
       // 取消成功才抹句柄：失败时保留句柄，下次 stop() 还能重试（本类会被管线保留以便重试）
       try {
@@ -242,29 +261,21 @@ public final class EntityPacketFilter extends PacketAdapter implements Listener 
    * 不触碰其它实体或世界，因此线程安全；登记进并发索引后封包线程立即可读。
    *
    * <p><b>为什么先判类型、再建表</b>：绝大多数实体都不在白名单里（普通怪、掉落物、箭矢、经验球…），
-   * 若像旧实现那样先 {@code typeIndexFor} 建表再判类型，那么「世界里只有非白名单实体」时也会凭空留下
-   * 一张空的内层表——外层 map 有界、内层却随「曾出现过实体的世界」增多，等于把泄漏换了个位置；
-   * 而空表对封包线程毫无用处（{@code isWhitelisted} 取不到键照样返回 false）。改为命中白名单才建表，
-   * 内层表只在「真的有白名单实体」的世界里存在，且能随 {@link WorldUnloadEvent} 一次性摘干净。
-   * 非白名单分支只 {@code get} 已有表：没有表就意味着该世界从未登记过白名单实体，此时无需清残留
-   * （没有表就没有残留），直接跳过即可，热路径也少一次容器写。
+   * 只有命中白名单才建表。普通实体可能复用旧 id，需要清理已有记录。
    */
   @EventHandler
   public void onEntityAddToWorld(EntityAddToWorldEvent event) {
+    if (stopping) {
+      return;
+    }
     try {
       Entity entity = event.getEntity();
-      String typeKey = typeKeyFor(entity.getType());
-      if (typeKey != null) {
-        // 白名单实体：命中才建表（事件在实体所属线程触发，读它自己的世界名安全，不跨区域）
-        typeIndexFor(entity.getWorld().getName()).put(entity.getEntityId(), typeKey);
-        return;
-      }
-      // 非白名单实体：必须清掉可能残留的旧映射。实体 id 会被服务端复用，若上一个占用者在白名单里，
-      // 残留映射会让这个新实体被误判为白名单（零位移包不再取消）——方向安全但白费带宽。
-      // 只取已有表：为 null 说明该世界从未登记过白名单实体，也就没有残留可清，不能顺手建表。
-      Map<Integer, String> perWorld = entityTypeIndex.get(entity.getWorld().getName());
-      if (perWorld != null) {
-        perWorld.remove(entity.getEntityId());
+      String worldName = entity.getWorld().getName();
+      int id = entity.getEntityId();
+      if (matchesWhitelist(entity.getType())) {
+        entityTypeIndex.ensureEntries(worldName).add(id);
+      } else {
+        entityTypeIndex.remove(worldName, id);
       }
     } catch (Throwable throwable) {
       // fail-open：登记失败最多让该实体走「未命中白名单」（保守侧），绝不影响封包主链路
@@ -284,28 +295,14 @@ public final class EntityPacketFilter extends PacketAdapter implements Listener 
    * ② A 的残留记录会让将来复用该 id 的普通实体被误判为白名单（少取消一些包）。两个方向都只影响
    * 白名单命中率、不改变实体位置同步，但根因明确，直接改用正确来源。
    *
-   * <p>顺带把「当前世界」也清一次（幂等）：{@code EntityAddToWorldEvent} 会为目标世界重新登记，
-   * 所以多清一条的代价只是某个同号实体短暂不被豁免；而漏清一条会留下永久残留。
+   * 目标世界可能已完成登记。迟到的旧世界移除事件只能清理来源世界。
    */
   @EventHandler
   public void onEntityRemoveFromWorld(EntityRemoveFromWorldEvent event) {
     try {
-      Entity entity = event.getEntity();
-      int entityId = entity.getEntityId();
-      // 权威来源：事件声明「正在离开的那个世界」（见方法说明，不能拿 entity.getWorld() 代替）
-      removeFromWorldIndex(event.getWorld().getName(), entityId);
-      // 兜底：实体此刻可能已被更新到目标世界，把当前世界也清一次（幂等，见方法说明）
-      removeFromWorldIndex(entity.getWorld().getName(), entityId);
+      entityTypeIndex.remove(event.getWorld().getName(), event.getEntity().getEntityId());
     } catch (Throwable throwable) {
       logThrottled(throwable);
-    }
-  }
-
-  /** 从某世界的类型索引里摘除一个实体 id（表不存在即无残留可清，绝不顺手建表）。 */
-  private void removeFromWorldIndex(String worldName, int entityId) {
-    Map<Integer, String> perWorld = entityTypeIndex.get(worldName);
-    if (perWorld != null) {
-      perWorld.remove(entityId);
     }
   }
 
@@ -332,7 +329,7 @@ public final class EntityPacketFilter extends PacketAdapter implements Listener 
   @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
   public void onWorldUnload(WorldUnloadEvent event) {
     try {
-      entityTypeIndex.remove(event.getWorld().getName());
+      entityTypeIndex.unload(event.getWorld().getName());
     } catch (Throwable throwable) {
       logThrottled(throwable);
     }
@@ -350,10 +347,13 @@ public final class EntityPacketFilter extends PacketAdapter implements Listener 
 
   @Override
   public void onPacketSending(PacketEvent event) {
-    if (!config.skipZeroMovement() || event.isCancelled() || event.getPlayer() == null) {
+    if (stopping || !config.skipZeroMovement() || event.isCancelled()) {
       return;
     }
     Player packetPlayer = event.getPlayer();
+    if (packetPlayer == null) {
+      return;
+    }
     UUID playerId = packetPlayer.getUniqueId();
     // 世界名只查 PlayerWorldIndex 快照：封包线程绝不读实体状态（Folia 上跨区域读会先打 ERROR 再抛）。
     // 世界名同时用于「实体类型索引」的世界维度（entityId 按世界各自计数，必须带上世界才能避免撞号）。
@@ -372,7 +372,6 @@ public final class EntityPacketFilter extends PacketAdapter implements Listener 
     }
 
     try {
-      PacketContainer packet = event.getPacket();
       PacketType type = event.getPacketType();
 
       // 到达口径（三分）：取消 0 的三种成因只能靠「哪一类包真的到了」来区分，见 ThrottleStats 说明。
@@ -399,7 +398,7 @@ public final class EntityPacketFilter extends PacketAdapter implements Listener 
       // 「具体类的声明字段」，而 MC 1.21.2 起该包把 xa/ya/za 与 entityId 都放进了基类
       // ClientboundMoveEntityPacket（子类不再声明任何实例字段）→ 两个访问器都取不到东西，
       // 本模块会静默退化为永远放行。故改走「沿继承链定位」的 MovePacketFields（详见其类注释）。
-      Object handle = packet.getHandle();
+      Object handle = event.getPacket().getHandle();
       MovePacketFields.Access access = MovePacketFields.of(handle);
       if (access == null) {
         // 字段定位不到（服务端/映射变更）：fail-open 放行。这一分支此前是纯静默放行，面板只剩「取消 0」，
@@ -413,13 +412,14 @@ public final class EntityPacketFilter extends PacketAdapter implements Listener 
       // 注：零位移取消会一并丢弃本包的 onGround 布尔。要修它必须按 entityId 维护「上次已下发的 onGround」
       // 才能判断该布尔是否携带新信息，而这需要与实体「加入/离开世界」事件配套的淘汰逻辑；该事件仅在 Paper
       // 上登记（Folia 下无法安全枚举实体、维护不了该索引），在 Folia 上该表会无界增长（内存泄漏风险）——
-      // 而 Folia 恰恰是 onGround 丢弃最严重的平台（其白名单索引为空 → isWhitelisted 恒 false → 所有零位移包
+      // 而 Folia 恰恰是 onGround 丢弃最严重的平台（其白名单索引为空 → 白名单判定恒 false → 所有零位移包
       // 都会被取消）。即便改用「容量封顶 + 清空」换取有界，也要在每个相对移动包（本项正是要削减开销的热路径）
       // 上多读一次布尔、多一次映射操作，得不偿失。权衡后此处保持不变：onGround 偶发滞后属低风险观感问题，
       // 无界状态 / 热路径加负的风险更高。
       boolean redundant = MovePacketFields.isZeroMove(access, handle);
 
-      if (!redundant || isWhitelisted(worldName, (int) access.entityId().get(handle))) {
+      if (!redundant || (!whitelist.isEmpty()
+          && entityTypeIndex.contains(worldName, (int) access.entityId().get(handle)))) {
         pass();
         return;
       }
@@ -437,25 +437,6 @@ public final class EntityPacketFilter extends PacketAdapter implements Listener 
     stats.entityPacketsPassed.increment();
   }
 
-  private boolean isWhitelisted(String worldName, int entityId) {
-    Map<Integer, String> perWorld = entityTypeIndex.get(worldName);
-    if (perWorld == null) {
-      return false;
-    }
-    String typeKey = perWorld.get(entityId);
-    return typeKey != null && whitelist.contains(typeKey);
-  }
-
-  /**
-   * 取（必要时懒建）某世界的实体类型索引；只由实体所属线程/主线程写入，封包线程只读。
-   *
-   * <p>调用方必须先确认实体类型命中白名单再调用：这里会无条件建表，用在不命中的分支上就会留下
-   * 「没有任何条目」的空内层表，让外层有界、内层无界的泄漏重新出现（见 {@code onEntityAddToWorld}）。
-   */
-  private Map<Integer, String> typeIndexFor(String worldName) {
-    return entityTypeIndex.computeIfAbsent(worldName, ignored -> new ConcurrentHashMap<>());
-  }
-
   /**
    * 兜底重建（分片版）：按「世界 → 已加载区块」分批、每批限量处理，游标跨 tick 推进。
    *
@@ -469,6 +450,9 @@ public final class EntityPacketFilter extends PacketAdapter implements Listener 
    * 本方法只在 Paper 主线程被调用（GlobalRegionScheduler），游标字段无需同步。
    */
   private void refreshEntityTypeIndex(int chunkBudget) {
+    if (stopping) {
+      return;
+    }
     try {
       List<World> worlds = Bukkit.getWorlds();
       if (worlds.isEmpty()) {
@@ -491,22 +475,17 @@ public final class EntityPacketFilter extends PacketAdapter implements Listener 
         // 就永远为假 —— rebuildWorldCursor 不推进，兜底只覆盖 Bukkit.getWorlds() 的第 0 个世界，
         // 其余世界（下界/末地）永远拿不到兜底，且「一轮完成」分支也永不执行（静默失效、无计数）。
         int take = Math.min(remaining, chunks.length - cursor);
-        // 内层表<b>按需创建</b>、且提到区块循环之外：旧实现把 typeIndexFor(...) 放在区块循环里，
-        // 于是「只要有已加载区块」的世界都会被无条件建一张内层表——即使该世界一个白名单实体都没有。
-        // 这既与本类声明的不变量（「非白名单分支绝不建表，否则留下空内层表」）矛盾，也白做每区块一次
-        // computeIfAbsent。这里先只查不建；本批真的扫到白名单实体时才建表，并在后续区块复用。
-        Map<Integer, String> perWorld = entityTypeIndex.get(world.getName());
+        // 每个世界每批只查一次。命中第一个白名单实体再建表。
+        Set<Integer> perWorld = entityTypeIndex.entries(world.getName());
         for (int i = 0; i < take; i++) {
           Chunk chunk = chunks[cursor + i];
           for (Entity entity : chunk.getEntities()) {
             int id = entity.getEntityId();
-            String typeKey = typeKeyFor(entity.getType());
-            if (typeKey != null) {
+            if (matchesWhitelist(entity.getType())) {
               if (perWorld == null) {
-                // 该世界本批第一个白名单实体：此刻才建内层表（与 onEntityAddToWorld 的「命中才建表」一致）
-                perWorld = typeIndexFor(world.getName());
+                perWorld = entityTypeIndex.ensureEntries(world.getName());
               }
-              perWorld.put(id, typeKey);
+              perWorld.add(id);
             } else if (perWorld != null) {
               // 非白名单实体：清掉可能残留的陈旧映射（id 被复用时的正确性兜底）。
               // 表不存在时无需清理（本来就一条条目都没有），因此只在已建表时执行。
@@ -533,30 +512,21 @@ public final class EntityPacketFilter extends PacketAdapter implements Listener 
   }
 
   /**
-   * 该实体类型是否命中白名单；命中返回归一化类型键，未命中返回 {@code null}。
+   * 该实体类型是否命中白名单。
    *
    * <p>先用解析出的实体类型直接比对（零字符串分配）：白名单通常只有个位数条目，全服实体动辄上千，
    * 对每个实体都做一次 {@code getKey().toString() + normalize()} 字符串分配是遍历的主要成本。
    * 只有白名单里存在「解析不出类型」的条目时才回退到归一化字符串比较，以保证语义与旧实现一致。
    */
-  private String typeKeyFor(EntityType type) {
+  private boolean matchesWhitelist(EntityType type) {
     if (whitelistedTypes.contains(type)) {
-      // 命中项取 EntityType 的 path（引用既有常量，不新建字符串）
-      String path = keyPathOrNull(type);
-      if (path != null) {
-        return path;
-      }
+      return true;
     }
-    if (!unresolvedWhitelist.isEmpty()) {
-      String path = keyPathOrNull(type);
-      if (path != null) {
-        String typeKey = normalize(path);
-        if (whitelist.contains(typeKey)) {
-          return typeKey;
-        }
-      }
+    if (unresolvedWhitelist.isEmpty()) {
+      return false;
     }
-    return null;
+    String path = keyPathOrNull(type);
+    return path != null && unresolvedWhitelist.contains(normalize(path));
   }
 
   /**

@@ -138,7 +138,6 @@ public final class RewritePipeline {
         } else {
           cached = new CachedChunk(decoded.sourceHash(), decoded.data(), decoded.positions(),
               decoded.occlusion());
-          cache.put(request.worldName(), request.chunkX(), request.chunkZ(), print, cached);
           fromDisk = true;
         }
       }
@@ -151,6 +150,10 @@ public final class RewritePipeline {
       fromDisk = false;
     }
     if (cached != null) {
+      if (fromDisk) {
+        // 通过遮挡完整性检查后才可占用内存预算。
+        cache.put(request.worldName(), request.chunkX(), request.chunkZ(), print, cached);
+      }
       return new Outcome(cached, null, fromDisk, sourceChanged, occlusionMissing, diskReject);
     }
 

@@ -5,6 +5,7 @@ import org.junit.jupiter.api.Test;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -240,6 +241,41 @@ class ChunkSectionDirectWidthTest {
         assertEquals(true, section.paletteContains(32000), "bits=" + bits + "：32000 必定可表示");
         assertEquals(false, section.paletteContains(-1), "bits=" + bits + "：负数不可表示");
       }
+    }
+  }
+
+  @Test
+  void failedGrowthToDirectLeavesOriginalPaletteAndCountsIntact() {
+    int[] palette = new int[256];
+    int[] indices = new int[4096];
+    for (int i = 0; i < palette.length; i++) {
+      palette[i] = i + 1;
+      indices[i] = i;
+    }
+    palette[255] = (1 << 15) + 1;
+    byte[] source = new TestChunkBuilder(MODERN)
+        .indirectSection(8, 4096, 0, palette, indices, 0, new int[] {1}).build();
+    try (Chunk chunk = new ChunkCodec(registry(), MODERN).decode(source, 1)) {
+      ChunkSection section = chunk.getSection(0);
+      int[] before = section.readAllBlockStates();
+      assertThrows(IllegalArgumentException.class, () -> section.setBlockState(0, 0));
+      assertEquals(8, section.bitsPerBlock());
+      assertEquals(256, section.paletteSize());
+      assertFalse(section.isModified());
+      assertArrayEquals(before, section.readAllBlockStates());
+      assertArrayEquals(source, chunk.finalizeOutput());
+    }
+  }
+
+  @Test
+  void oversizedDirectWriteCannotSilentlyAliasAnotherState() {
+    byte[] source = new TestChunkBuilder(MODERN)
+        .directSection(15, 0, 0, new int[4096], 0, new int[] {1}).build();
+    try (Chunk chunk = new ChunkCodec(registry(), MODERN).decode(source, 1)) {
+      ChunkSection section = chunk.getSection(0);
+      assertThrows(IllegalArgumentException.class, () -> section.setBlockState(7, (1 << 15) + 3));
+      assertFalse(section.isModified());
+      assertEquals(0, section.getBlockState(7));
     }
   }
 }

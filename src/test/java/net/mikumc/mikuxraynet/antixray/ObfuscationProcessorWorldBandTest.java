@@ -417,4 +417,17 @@ class ObfuscationProcessorWorldBandTest {
     }
     return AntiXrayConfig.from(configuration);
   }
+
+  @Test
+  void explicitEmptyOverrideNeverFallsBackToDefaultDimension() {
+    var rules = config("world-overrides:\n  lobby:\n    enabled: false\n");
+    var defaults = profile(new int[] {STONE}, new int[0], Integer.MIN_VALUE, Integer.MAX_VALUE);
+    var processor = new ObfuscationProcessor(codec(), state -> true, false, true,
+        new ObfuscationProcessor.PaletteOptions(false, false), false, null, defaults,
+        new ObfuscationProcessor.WorldProfile[] {ObfuscationProcessor.WorldProfile.EMPTY}, rules);
+    byte[] source = chunk(stoneWithTarget(index(8, 8, 8)));
+    assertTrue(processor.isActive());
+    assertFalse(processor.rewrite(source, 1, 42L, null, "lobby", 0).changed());
+    assertTrue(processor.rewrite(source, 1, 42L, null, "survival", 0).changed());
+  }
 }

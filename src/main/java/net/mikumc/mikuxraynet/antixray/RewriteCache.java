@@ -4,38 +4,14 @@ import java.util.ArrayDeque;
 import java.util.Objects;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.LongAdder;
 import java.util.function.LongSupplier;
 import java.util.function.ToLongFunction;
 
 /**
- * 反矿透改写缓存（自研）。
- *
- * <p><b>生命周期设计与上游实现的核心差异</b>：键只由 {@code (世界名, chunkX, chunkZ, 配置指纹)}
- * 组成，全部为基本类型或不可变字符串，绝不持有 {@code World / Chunk / Player / PacketContainer}
- * 等强引用；因此条目不会把世界对象钉在堆上，世界卸载时再显式整体失效即可。
- *
- * <p>容量与过期策略：<b>近似 LRU</b>（second-chance / CLOCK）+ {@code maximumSize} +
- * {@code maximumBytes} + {@code expireAfterAccess}。读取走无锁 {@link ConcurrentHashMap}（不再全局同步、
- * 不再每次访问改动链表），写入与淘汰在同步块内串行维护一条 second-chance 环形队列——因此多个工作线程
- * 可并发读取同一缓存，多条区块包的读路径不再被逐个串行化（旧实现是 {@code synchronized get} +
- * accessOrder {@code LinkedHashMap}，每次 get 都独占锁、改动链表并新建 {@code Key}；本实现的热路径改用
- * 线程本地探针查询，见 {@link Key}）。淘汰语义仍为
- * 「优先淘汰最久未使用」：被访问过的条目获得一次「第二次机会」，未被再次访问即被淘汰。
- *
- * <p><b>为什么除了条目数还要有字节上限</b>：改写结果的单条体积由区块大小决定（改写后字节 +
- * 伪装坐标数组 + 整列遮挡负载，实测量级 30~60 KB），只按条目数封顶时「条目上限 × 单条体积」会随
- * 大区块/密集矿区漂移到 GB 级——而本缓存与玩家视野区块数直接相关，大服上很容易填满。故同时按
- * {@code weigher} 累计的字节数淘汰：两个上限谁先到顶就以谁为准（与磁盘缓存的 max-entries +
- * max-file-size-mb 同一思路）。{@code weigher == null} 时不做字节记账（离线单测与旧行为）。
- *
- * <p><b>过期回收为什么不能只靠 get / 顶满淘汰</b>：多数区块只下发一次、此后永不 {@code get}，这类
- * 「冷条目」既不触发 {@code get} 的过期检查、也在容量未顶满时不经过淘汰扫描，于是「按过期时间回收」
- * 对它们失效、条目会无限期驻留到顶满上限，{@code size()} 也会与真实占用背离。因此在每次新建条目的
- * {@link #put} 里做一次<b>摊还清理</b>（{@link #amortizedCleanup()}）：按 lastAccessNanos 巡检固定
- * 条数的环节点，回收过期冷条目并丢弃已从主存储消失的死节点。成本按 put 摊还为 O(1)，且沿用既有
- * {@link #clockLock}，不引入新锁。
+ * 区块改写缓存。命中和未命中使用线程本地探针，只有写入或回收才需要同步。
+ * CLOCK 队列只保留键，读侧删除过期条目后不再引用区块数据。
+ * 条目数和字节预算同时生效，冷条目在后续写入时分批回收。
  *
  * @param <V> 缓存值类型；由调用方保证值本身也不持有世界/封包引用
  */
@@ -203,7 +179,7 @@ public final class RewriteCache<V> {
     /** 值可被同键覆盖（原地更新）——避免覆盖时在环形队列里留下重复节点。 */
     private volatile V value;
     /** 该条目的近似字节占用（{@code weigher} 给出；不做字节记账时恒为 0）。 */
-    private volatile long sizeBytes;
+    private long sizeBytes;
     private volatile long lastAccessNanos;
     /** second-chance 位：被访问过即置 true；淘汰扫描时给一次「第二次机会」。 */
     private volatile boolean referenced;
@@ -225,7 +201,7 @@ public final class RewriteCache<V> {
   private final long expireAfterAccessNanos;
   private final LongSupplier clock;
 
-  /** 主存储：读取完全无锁。 */
+  /** 活跃条目的读取不获取 clockLock。 */
   private final ConcurrentHashMap<Key, CacheEntry<V>> entries = new ConcurrentHashMap<>();
   /** 环只持有键；读取移除过期条目后，即使没有后续写入，环也不保留区块负载。 */
   private final ArrayDeque<Key> clockQueue = new ArrayDeque<>();
@@ -233,7 +209,7 @@ public final class RewriteCache<V> {
   private final Object clockLock = new Object();
 
   /** 当前条目占用的近似字节总数（与 {@code entries} 口径一致：只统计仍驻留在主存储里的条目）。 */
-  private final AtomicLong bytes = new AtomicLong();
+  private volatile long bytes;
 
   private final LongAdder hits = new LongAdder();
   private final LongAdder misses = new LongAdder();
@@ -269,230 +245,140 @@ public final class RewriteCache<V> {
 
   /** 读取；未命中或已过期返回 {@code null}（过期条目会被立即移除）。 */
   public V get(String worldName, int x, int z, int configHash) {
-    // 热路径：用线程本地探针查询，不新建 Key（探针只作查询键，绝不会被存进 Map）
     CacheEntry<V> entry = entries.get(Key.Probe.local().set(worldName, x, z, configHash));
-    long now = clock.getAsLong();
-
     if (entry == null) {
       misses.increment();
       return null;
     }
-    if (now - entry.lastAccessNanos > expireAfterAccessNanos) {
-      // 复核后再删：put 对同键是「原地刷新同一个 CacheEntry」（lastAccessNanos / value 都可能刚被更新）。
-      // 若在「读取 lastAccessNanos」与「删除」之间恰好被刷新，直接 remove(entry.key, entry) 会把刚刷新
-      // 的条目整条删掉（只多一次重算，非数据错误，但属无谓浪费）。computeIfPresent 在 bin 锁内以
-      // 「当前值」复核，保证只删此刻确实仍过期的条目。
-      long[] evictedBytes = {0L};
-      CacheEntry<V> live = entries.computeIfPresent(entry.key, (key, current) -> {
-        if (now - current.lastAccessNanos > expireAfterAccessNanos) {
-          // 在 bin 锁内同时扣账：移除发生后本线程是唯一见过该体积的一方，不扣会让字节数永久虚高。
-          evictedBytes[0] = current.sizeBytes;
+    long now = clock.getAsLong();
+    if (expired(entry, now)) {
+      // 只有过期慢路径需要与写入、清表串行。锁内重新确认，不能删掉同键的新版本。
+      synchronized (clockLock) {
+        entry = entries.get(entry.key);
+        now = clock.getAsLong();
+        if (entry == null || expired(entry, now)) {
+          if (entry != null) {
+            removeEntry(entry);
+          }
+          misses.increment();
           return null;
         }
-        return current;
-      });
-      if (live != null) {
-        // 期间被同键 put 刷新（value / 访问时间已更新）：按刷新后的值命中，不计一次虚假未命中
-        live.lastAccessNanos = now;
-        live.referenced = true;
-        hits.increment();
-        return live.value;
       }
-      if (evictedBytes[0] != 0L) {
-        bytes.addAndGet(-evictedBytes[0]);
-      }
-      misses.increment();
-      return null;
     }
-
     entry.lastAccessNanos = now;
     entry.referenced = true;
     hits.increment();
     return entry.value;
   }
 
-  /** 写入或覆盖；同键只调整权重差，不重复加入 CLOCK 队列。 */
-  public void put(String worldName, int x, int z, int configHash, V value) {
-    long now = clock.getAsLong();
-    long sizeBytes = weigher == null ? 0L : Math.max(0L, weigher.applyAsLong(value));
-    if (weigher != null && sizeBytes > maximumBytes) {
-      // 单条就超过总预算：不缓存。否则它一入缓存就会立刻触发淘汰、把它之前的条目全部挤掉，
-      // 表现为「缓存命中率莫名其妙归零」；调用方按未命中处理即可（只多算一次改写）。
-      return;
-    }
-    // 同键覆盖（热路径）：用线程本地探针查询，不新建 Key
-    CacheEntry<V> existing = entries.get(Key.Probe.local().set(worldName, x, z, configHash));
-    if (existing != null) {
-      overwrite(existing, value, sizeBytes, now);
-      return;
-    }
-
-    // 只有真正新建条目才需要不可变的 Key（它会被 Map 长期持有）
-    Key key = new Key(worldName, x, z, configHash);
-    CacheEntry<V> entry = new CacheEntry<>(key, value, sizeBytes, now);
-    CacheEntry<V> previous = entries.putIfAbsent(key, entry);
-    if (previous != null) {
-      // 并发插入同键：以先入者为存活条目，仅更新其值，绝不重复入队（否则队列会长出陈旧节点）。
-      overwrite(previous, value, sizeBytes, now);
-      return;
-    }
-    // 字节记账必须与 CLOCK 队列维护在同一把锁内：invalidateAll/invalidateWorld 会在 clockLock 内
-    // 清表并按剩余条目重算字节；若增账在锁外，交错时会出现「条目已被清掉、账却仍被加上」的永久偏高
-    // （该节点随后被当死节点丢弃、永不扣回 → 累积越过上限后缓存被持续挤空，直到重启）。
-    synchronized (clockLock) {
-      if (entries.get(key) != entry) {
-        // 并发失效已先一步摘除本条目：不入队、不记账，否则留下永不回收的账目
-        return;
-      }
-      if (sizeBytes != 0L) {
-        bytes.addAndGet(sizeBytes);
-      }
-      clockQueue.addLast(key);
-      evictOverflow();
-      // 顶满淘汰只在超容量时触发，冷条目的过期回收必须另有着落：每次新建条目顺带巡检少量节点
-      amortizedCleanup();
-    }
+  private boolean expired(CacheEntry<V> entry, long now) {
+    return now - entry.lastAccessNanos > expireAfterAccessNanos;
   }
 
-  /** 同键覆盖复用原 CLOCK 节点。同体积写不碰队列；变大时必须在本次 put 内兑现总预算。 */
-  private void overwrite(CacheEntry<V> entry, V value, long sizeBytes, long now) {
-    synchronized (entry) {
-      long delta = sizeBytes - entry.sizeBytes;
-      entry.value = value;
-      entry.lastAccessNanos = now;
-      entry.referenced = true;
-      if (delta != 0L) {
-        synchronized (clockLock) {
-          if (entries.get(entry.key) == entry) {
-            // 淘汰与世界失效也看 sizeBytes，不能先发布新权重再等待记账锁。
-            entry.sizeBytes = sizeBytes;
-            long total = bytes.addAndGet(delta);
-            if (delta > 0L && total > maximumBytes) {
-              evictOverflow();
-            }
+  public void put(String worldName, int x, int z, int configHash, V value) {
+    long weight = weigher == null ? 0L : Math.max(0L, weigher.applyAsLong(value));
+    if (weight > maximumBytes) {
+      return;
+    }
+    // 发布条目、入环和记账必须同锁。否则世界失效时能看到尚未入账的条目并重复计费。
+    synchronized (clockLock) {
+      long now = clock.getAsLong();
+      CacheEntry<V> existing = entries.get(Key.Probe.local().set(worldName, x, z, configHash));
+      if (existing != null) {
+        long delta = weight - existing.sizeBytes;
+        existing.sizeBytes = weight;
+        existing.lastAccessNanos = now;
+        existing.referenced = true;
+        existing.value = value;
+        if (delta != 0L) {
+          bytes += delta;
+          if (bytes > maximumBytes) {
+            evictOverflow(now);
           }
         }
+        return;
       }
+
+      Key key = new Key(worldName, x, z, configHash);
+      entries.put(key, new CacheEntry<>(key, value, weight, now));
+      clockQueue.addLast(key);
+      bytes += weight;
+      evictOverflow(now);
+      amortizedCleanup(now);
     }
   }
 
-  /**
-   * 摊还清理：从 CLOCK 环队首起最多巡检 {@value #CLEANUP_NODES_PER_PUT} 个节点，处理三件事——
-   * <ul>
-   *   <li><b>丢弃死节点</b>：该键已从主存储消失（被 {@link #get} 的过期检查或失效方法移除）却仍留在环里
-   *       的陈旧引用，直接丢弃，避免环随冷条目读取无限增长；</li>
-   *   <li><b>主动剔除过期冷条目</b>：{@code put} 一次后永不再被 {@code get} 的条目，按 {@code lastAccessNanos}
-   *       判定已过期即从主存储移除，兑现 {@code expireAfterAccess} 的回收承诺；</li>
-   *   <li><b>保留仍有效的节点</b>：原样轮转回队尾，<b>不改动其 second-chance 位</b>，淘汰语义与顺序保持不变。</li>
-   * </ul>
-   * 只在 {@link #clockLock} 内调用；每次最多常量条，均摊成本 O(1)。
-   */
-  private void amortizedCleanup() {
-    long now = clock.getAsLong();
+  private void amortizedCleanup(long now) {
     for (int inspected = 0; inspected < CLEANUP_NODES_PER_PUT; inspected++) {
       Key key = clockQueue.pollFirst();
       if (key == null) {
-        return;
+        break;
       }
-      CacheEntry<V> candidate = entries.get(key);
-      if (candidate == null || candidate.key != key) {
-        continue; // 键已移除或以相同坐标重建；旧节点不代表新条目。
-      }
-      if (now - candidate.lastAccessNanos > expireAfterAccessNanos) {
-        removeEntry(candidate.key, candidate); // 过期冷条目：主动回收，不再无限期驻留
+      CacheEntry<V> entry = entries.get(key);
+      if (entry == null || entry.key != key) {
         continue;
       }
-      clockQueue.addLast(key); // 仍有效：原样轮转回队尾（保留 referenced 位）
+      if (expired(entry, now)) {
+        removeEntry(entry);
+      } else {
+        clockQueue.addLast(key);
+      }
     }
   }
 
-  /**
-   * second-chance 淘汰：<b>先剔除已过期条目</b>（它们绝不占用淘汰名额、也不该挤掉仍有效的条目），
-   * 队列里已被移除的陈旧节点直接丢弃，被访问过的条目让一次机会。
-   *
-   * <p>两个上限（条目数 / 字节数）任一超限即继续淘汰；字节数只由 {@code weigher} 累计，
-   * 未做字节记账时 {@code maximumBytes} 为 {@link Long#MAX_VALUE}，条件恒不成立。
-   */
-  private void evictOverflow() {
-    long now = clock.getAsLong();
-    while (entries.size() > maximumSize || bytes.get() > maximumBytes) {
+  private void evictOverflow(long now) {
+    // 持续命中的热键也只给一轮机会，避免读方在淘汰扫描期间反复置位。
+    int remaining = clockQueue.size();
+    while (entries.size() > maximumSize || bytes > maximumBytes) {
       Key key = clockQueue.pollFirst();
       if (key == null) {
-        // 已知窗口（非「理论上不会发生」）：并发 put 可能在「已 entries.putIfAbsent、尚未入队」之间
-        // 被本方法看到——此时 entries.size() 已超标但队列暂时为空。此刻直接放弃本轮淘汰是安全的：
-        // 那个 put 紧接着就会入队并自己再调一次 evictOverflow；超额量上界 = 同时在途的 put 数
-        // （≤ 工作线程数），对内存影响可忽略。把入队也塞进本锁虽能消除该窗口，但会把所有 put
-        // 串行化，代价远大于收益。
         return;
       }
-      CacheEntry<V> candidate = entries.get(key);
-      if (candidate == null || candidate.key != key) {
-        continue; // 陈旧节点（该键已被失效或过期移除）
-      }
-      if (now - candidate.lastAccessNanos > expireAfterAccessNanos) {
-        // 已过期：直接移除并释放名额——过期条目不应被 CLOCK 当作有效候选
-        removeEntry(candidate.key, candidate);
+      boolean allowSecondChance = remaining-- > 0;
+      CacheEntry<V> entry = entries.get(key);
+      if (entry == null || entry.key != key) {
         continue;
       }
-      if (candidate.referenced) {
-        candidate.referenced = false;
+      if (allowSecondChance && entry.referenced && !expired(entry, now)) {
+        entry.referenced = false;
         clockQueue.addLast(key);
-        continue;
+      } else {
+        removeEntry(entry);
       }
-      removeEntry(candidate.key, candidate);
     }
   }
 
-  /**
-   * 从主存储移除并扣减字节账；只有真正移除成功的那一次才扣（并发下另一个线程可能已先删）。
-   *
-   * @return 是否真的移除了
-   */
-  private boolean removeEntry(Key key, CacheEntry<V> entry) {
-    if (!entries.remove(key, entry)) {
-      return false;
+  private void removeEntry(CacheEntry<V> entry) {
+    if (entries.remove(entry.key, entry)) {
+      bytes -= entry.sizeBytes;
     }
-    if (entry.sizeBytes != 0L) {
-      bytes.addAndGet(-entry.sizeBytes);
-    }
-    return true;
   }
 
-  /** 使某个世界的全部条目失效（世界卸载时调用）。 */
   public void invalidateWorld(String worldName) {
     synchronized (clockLock) {
-      entries.keySet().removeIf(key -> key.worldName().equals(worldName));
-      clockQueue.removeIf(key -> key.worldName().equals(worldName));
-      // 移除路径无法逐条扣账（removeIf 不回报被删条目），这里按剩余条目重算一次；
-      // 世界卸载是低频事件，O(n) 重算可忽略，换来的是字节账绝不漂移。
-      recomputeBytes();
+      clockQueue.removeIf(key -> {
+        if (!key.worldName().equals(worldName)) {
+          return false;
+        }
+        CacheEntry<V> entry = entries.get(key);
+        if (entry != null && entry.key == key) {
+          removeEntry(entry);
+        }
+        return true;
+      });
     }
   }
 
-  /** 使全部条目失效（配置重载等场景）。 */
   public void invalidateAll() {
     synchronized (clockLock) {
       entries.clear();
       clockQueue.clear();
-      bytes.set(0L);
+      bytes = 0L;
     }
   }
 
-  /** 按主存储里的现存条目重算字节总数（只在失效等低频路径调用）。 */
-  private void recomputeBytes() {
-    if (weigher == null) {
-      return;
-    }
-    long total = 0L;
-    for (CacheEntry<V> entry : entries.values()) {
-      total += entry.sizeBytes;
-    }
-    bytes.set(total);
-  }
-
-  /** 当前条目占用的近似字节总数（诊断用；{@code weigher == null} 时恒为 0）。 */
   public long bytes() {
-    return bytes.get();
+    return bytes;
   }
 
   /**

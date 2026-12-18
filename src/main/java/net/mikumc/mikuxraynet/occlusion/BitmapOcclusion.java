@@ -34,9 +34,8 @@ public final class BitmapOcclusion implements SectionOcclusion {
   /**
    * 置位数（遮挡格数）：让 {@link #isEmpty()} 与负载标签判定 O(1)。
    *
-   * <p><b>为什么缓存而不每次扫 64 个 long</b>：方块补丁路径每格都要问一次「该段是否已变空」，
-   * 而批量补丁一次可写 4096 格——逐格全扫就是每条补丁批几十万次 long 读取，且发生在持写锁的封包线程上。
-   * 写者唯一（{@code OcclusionStore} 的 writeMutex 内），读侧可能并发（负载编码），故用 volatile 发布。
+   * <p>批量补丁在每组同段写入结束后检查空段，单格变更也无需重扫 64 个 long。
+   * 写者由 {@code OcclusionStore} 的写锁串行化，读者通过 volatile 读取计数。
    */
   private volatile int occludingCount;
 
@@ -50,12 +49,7 @@ public final class BitmapOcclusion implements SectionOcclusion {
    *
    * <p>构造后本对象持有的是<b>副本</b>，外部数组的后续改动不影响本实例。
    *
-   * <p><b>为什么是静态工厂而不是构造器</b>：本类还需要一个「接管数组、不复制」的私有构造器
-   * （见 {@link #BitmapOcclusion(long[])}），两者签名都是 {@code (long[])}、无法共存；把复制版做成工厂
-   * 恰好让「接管」这个更危险的语义留在私有侧，外部调用方不可能误用不复制版本。
-   *
-   * <p>解码路径（{@code OcclusionPayload.decode}）必须用它：解码缓冲是逐段复用的，不复制会让相邻
-   * section 共享同一份数组。
+   * <p>跨包调用者使用本方法。包内解码器为每个段新建独立数组，直接移交所有权。
    */
   public static BitmapOcclusion copyOf(long[] source) {
     long[] copy = new long[WORD_COUNT];
@@ -66,9 +60,12 @@ public final class BitmapOcclusion implements SectionOcclusion {
   /**
    * 直接接管 {@code words}（<b>不复制</b>）：调用方必须保证该数组此后不再被外部持有或修改。
    *
-   * <p>只在类内部使用（{@link #solid()} / {@link #fromStateLookup} 传入的都是刚分配、尚未外泄的数组）。
+   * <p>仅限包内为单段单独分配的数组，禁止传入复用缓冲。
    */
-  private BitmapOcclusion(long[] words) {
+  BitmapOcclusion(long[] words) {
+    if (words.length != WORD_COUNT) {
+      throw new IllegalArgumentException("遮挡位图必须包含 " + WORD_COUNT + " 个 long");
+    }
     this.words = words;
     int count = 0;
     for (long word : words) {
@@ -162,7 +159,11 @@ public final class BitmapOcclusion implements SectionOcclusion {
    * 好「所在 section」）。单写多读场景下，本方法必须由唯一写者调用。
    */
   public void setOccluding(int x, int y, int z, boolean occluding) {
-    int packed = SectionOcclusion.packLocal(x, y, z);
+    setPacked(SectionOcclusion.packLocal(x, y, z), occluding);
+  }
+
+  /** 批量补丁与回放共用同一个已校验的局部下标。 */
+  void setPacked(int packed, boolean occluding) {
     int wordIndex = packed >>> 6;
     long mask = 1L << packed;
     long word = (long) WORDS.getOpaque(words, wordIndex);

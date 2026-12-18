@@ -421,14 +421,7 @@ public final class ProtocolLibAsyncListener extends PacketAdapter {
     return changeJournal;
   }
 
-  /**
-   * 已交给区域调度器、但尚未进入工作池的抓取任务（{@link #scheduleCaptureThenRewrite} 登记）。
-   *
-   * <p><b>为什么需要它</b>：这类任务既不在 {@code MikuWorkPool.pending} 里（还没入池），其超时看门狗
-   * 也会随停用被 {@code shutdownNow} 丢弃——如果登记后不做记录，停用时就没有任何途径枚举并放行它们。
-   * 停用（{@link #unregisterBukkitHooks()}）会遍历本集合主动放行。
-   */
-  private final Set<RewriteTask> pendingCaptures = ConcurrentHashMap.newKeySet();
+  private final PendingCaptures pendingCaptures = new PendingCaptures();
   private final Set<ChunkBatchGate> pendingFinishes = ConcurrentHashMap.newKeySet();
 
   /**
@@ -522,16 +515,8 @@ public final class ProtocolLibAsyncListener extends PacketAdapter {
    * 注销本监听器的玩家退出监听（与 {@link #registerQuitHook()} 配对，停用时调用），并清空闸门表。
    */
   public void unregisterBukkitHooks() {
-    // 首行置位：此后任何迟到的抓取回调都必须自行放行（见 stopping 字段说明），
-    // 否则该区块封包会永久无人 signalOnce（停用期工作池与看门狗均已关闭，不会再有兜底）。
     stopping = true;
-    // 仅靠 stopping 还不够：区域调度器在插件停用后可能<b>根本不执行</b>抓取回调，此时上面的检查
-    // 永远跑不到。这里主动把「已调度但未入工作池」的抓取任务全部放行（signalOnce 的闸门 CAS
-    // 保证与「回调稍后仍执行」这一路恰好一个生效，不会重复放行）。
-    for (RewriteTask pending : Set.copyOf(pendingCaptures)) {
-      pending.releaseOnTimeout();
-    }
-    pendingCaptures.clear();
+    pendingCaptures.close();
     for (ChunkBatchGate gate : pendingFinishes) {
       gate.forceRelease();
     }
@@ -902,66 +887,62 @@ public final class ProtocolLibAsyncListener extends PacketAdapter {
       return;
     }
 
+    // 封包先登记延迟，否则看门狗可能在 +1 之前就归还额度。
+    try {
+      marker.incrementProcessingDelay();
+    } catch (Throwable throwable) {
+      if (gate != null) {
+        gate.chunkDone();
+      }
+      logThrottled("区块延迟登记失败，已按原包放行", throwable);
+      return;
+    }
     ScheduledFuture<?> timeout;
-    // 延迟登记必须先于看门狗注册（与旧实现顺序对调，行为等价性说明）：
-    // 旧实现先 scheduleTimeout 再 incrementProcessingDelay——两步之间若调度线程抢先触发看门狗，
-    // task.releaseOnTimeout() 会立刻放行封包，而主线程随后才登记的 +1 延迟计数将无人归还，
-    // 在该玩家的异步队列里留下永不返还的延迟额度。对调后「已放行但延迟未登记」的窗口不复存在；
-    // 两步对调本身不改变任何成功路径的行为：看门狗在延迟登记后才可能触发，放行仍由
-    // RewriteTask#signalOnce 保证「恰好一次」。
-    marker.incrementProcessingDelay();
     try {
       timeout = workPool.scheduleTimeout(() -> {
         if (task.releaseOnTimeout()) {
           stats.chunksTimedOut.increment();
         }
-        // 看门狗到点即任务终结（不论是否由本线程放行），必须解除「已交给区域调度器、尚未入池」的登记：
-        // 区域回调若永不执行（世界卸载 / 区域重建），这枚登记会连同 PacketEvent 和整块区块字节
-        // 一起驻留到插件停用为止——封包虽已被放行，内存却泄漏。
-        pendingCaptures.remove(task);
+        pendingCaptures.timedOut(task);
       }, timeoutMillis);
     } catch (Throwable throwable) {
-      // 已登记延迟但看门狗没注册成功（通常为插件停用中）：走一次放行动作把刚登记的延迟
-      // 「用掉」（signalPacketTransmission 即放行本封包），等价于旧实现的「未登记延迟直接放行」。
-      // 批次计数已在 batches.acquire 处登记，release 动作里的 gate.chunkDone() 会把它正好归还（净零）。
-      logThrottled("超时看门狗登记失败，已按原包放行", throwable);
       task.signalOnce();
+      logThrottled("超时看门狗登记失败，已按原包放行", throwable);
       return;
     }
 
-    // 邻块快照未命中：先转主线程 / Folia 区域线程抓取，抓完再交给工作线程
-    // （写入权仍在看门狗手里，抓取期间超时照样会放行原包）
-    // 只在真的需要时才抓：mode=all 的世界改写不做 6 面遮挡判定（见 ObfuscationProcessor#rewrite），
-    // 邻块数据用不到，抓取与随之而来的区域线程调度都是纯开销。
-    // 这三个调用都可能抛 Throwable（实时配置读取、邻块缓存查询、区域调度器受理）。此刻延迟已登记、
-    // 看门狗已注册，异常一旦漏出去，本封包就只能干等看门狗（默认 2500 ms）才被放行——违反「失败立即
-    // fail-open」。故与下面 workPool.execute 的失败分支保持一致：取消看门狗 + 立刻放行原包。
     try {
       if (neighborsNeeded(context.worldName(), dimension)
           && neighborProvider.cached(context.worldName(), accessor.chunkX(), accessor.chunkZ()) == null
-          && scheduleCaptureThenRewrite(task, accessor, context.world(), timeout)) {
+          && context.world() != null) {
+        scheduleCaptureThenRewrite(task, accessor, context.world(), timeout);
         return;
       }
     } catch (Throwable throwable) {
-      // 本区块以原始（未伪装）状态下发，计入「已处理但未改写」口径；日志走分类限流，异常时不会刷屏。
-      stats.chunksSkipped.increment();
+      if (task.releaseOnTimeout()) {
+        stats.chunksSkipped.increment();
+      }
+      cancelQuietly(timeout);
       logThrottled("邻区块抓取调度异常，已按原包放行", throwable);
-      timeout.cancel(false);
-      task.signalOnce();
       return;
     }
+    submitRewrite(task, accessor, timeout);
+  }
 
+  private void submitRewrite(RewriteTask task, ChunkPacketAccessor accessor, ScheduledFuture<?> timeout) {
+    if (!canPrepareRewrite(task)) {
+      task.releaseOnTimeout();
+      cancelQuietly(timeout);
+      return;
+    }
     try {
       workPool.execute(task, () -> handleAsync(task, accessor, timeout));
     } catch (Throwable throwable) {
-      // 已登记延迟却没能入队：必须立即放行，否则该封包永久卡住。
-      // 只有「确实由本次放行」才计入「队列满未伪装」——看门狗可能已在这几微秒里先超时放行，
-      // 那时该区块已计入 chunksTimedOut，这里再计一次就是幻影归因（releaseOnTimeout 的 CAS 会区分）。
       if (task.releaseOnTimeout()) {
         stats.chunksSkippedQueueFull.increment();
       }
+      cancelQuietly(timeout);
       logThrottled("区块改写任务入队失败，已按原包放行", throwable);
-      timeout.cancel(false);
     }
   }
 
@@ -1235,96 +1216,32 @@ public final class ProtocolLibAsyncListener extends PacketAdapter {
     }
   }
 
-  /**
-   * 让主线程 / Folia 区域线程抓取邻块贴边快照，抓完再把改写交给工作线程。
-   *
-   * <p>抓取期间**不**取得写入权，因此看门狗超时仍能放行原包（fail-open）；若抓取回调迟于超时执行，
-   * 回调会在抓取之前就终止（任务已过期，后续改写注定被 {@link RewriteTask#tryBeginWrite()} 拒绝）。
-   *
-   * @return true 表示调度成功（放行责任由抓取链路或看门狗承担）；false 表示无法调度，调用方按缺失策略
-   *         继续（停用竞态下本方法可能已直接放行该任务，{@link RewriteTask#signalOnce()} 幂等，重复放行无害）
-   */
-  private boolean scheduleCaptureThenRewrite(RewriteTask task, ChunkPacketAccessor accessor, World world,
+  private void scheduleCaptureThenRewrite(RewriteTask task, ChunkPacketAccessor accessor, World world,
       ScheduledFuture<?> timeout) {
-    if (world == null) {
-      return false;
+    if (!pendingCaptures.register(task, timeout)) {
+      return;
     }
-
-    Runnable capture = () -> {
-      // 首行注销登记：此后该任务的放行责任回到「本回调内部」或「工作池 / 看门狗」，
-      // 停用路径不再需要（也不应该）替它放行。
-      pendingCaptures.remove(task);
-      // 停用中（插件停用 / 热重载）：本回调可能已不再被执行，即便执行也不能再走「先抓取、再入工作池」——
-      // 工作池与看门狗都已随停用关闭，入队只会被丢弃。立刻自行放行原包，避免该区块封包永久无人
-      // signalOnce（玩家卡在区块加载界面直到重登）。
-      if (stopping) {
-        // 首行已无条件摘除登记；本回调其余早退分支无需再摘（task 不会在回调执行期间被重新登记）
-        timeout.cancel(false);
-        task.signalOnce();
-        return;
-      }
-      // 抓取之前先挡掉「已过期」的任务：抓取要做 4 份 ChunkSnapshot（约 0.8 ms）且全落在主线程 /
-      // 区域线程上，而超过处理时限的任务随后的改写注定被 tryBeginWrite 拒绝——属纯浪费；工作池饱和时
-      // 过期任务会成堆压在区域线程上，正是最该挡住的时候。
-      // 这里必须先用 expired() 收窄：releaseOnTimeout() 不是「是否已放行」的查询接口，只要写入权还是
-      // OPEN 就会被它抢到并放行原包。对尚未到期的正常任务这么调，等于把每个需要邻块的区块都按原包放行、
-      // 彻底跳过抓取与改写，功能直接失效。
-      if (task.expired()) {
-        // 已到时限：由本回调抢先放行（fail-open 语义本就成立），并沿用看门狗的「超时放行」计数口径；
-        // 返回 false 表示看门狗 / 停用兜底已先一步放行，同样不必再抓取。
-        if (task.releaseOnTimeout()) {
-          stats.chunksTimedOut.increment();
-        }
-        // 停用竞态兜底：若 stopping 恰在上一处检查之后置位，本次 remove 可能早于 unregisterBukkitHooks
-        // 的快照，任务因而不在快照里，而看门狗又会随 close() 一同关闭——此时由本线程放行
-        // （signalOnce 幂等，已放行过则什么都不做）。
-        if (stopping) {
-          task.signalOnce();
-        }
-        return;
-      }
-      try {
-        neighborProvider.capture(world, task.chunkX(), task.chunkZ());
-      } catch (Throwable throwable) {
-        logThrottled("邻区块贴边快照抓取失败，已按缺失策略降级", throwable);
-      }
-
-      try {
-        workPool.execute(task, () -> handleAsync(task, accessor, timeout));
-      } catch (Throwable throwable) {
-        // 任何意外都必须归还这次延迟，否则该封包永久卡住。抓取路径已跨过一次区域调度往返，
-        // 此刻被拒基本就是队列打满，与预判分支同口径计数（同样只在本次真的放行时计）。
-        if (task.releaseOnTimeout()) {
-          stats.chunksSkippedQueueFull.increment();
-        }
-        logThrottled("邻区块抓取后的改写调度失败，已按原包放行", throwable);
-        timeout.cancel(false);
-      }
-    };
-
     try {
-      // 登记必须先于调度：调度成功那一刻回调就可能立即执行（Paper 的主线程队列、Folia 的区域线程），
-      // 若先调度后登记，回调里的 remove 会晚于随后的 add，把登记永久留在表里。
-      pendingCaptures.add(task);
-      // 登记后立刻复查 stopping——与 MikuWorkPool#execute「登记后再读一次 closed」是同一套双检协议：
-      // 读到 false ⇒ 停用流程尚未置位 ⇒ 其「取登记表快照」一定晚于本次登记 ⇒ 本任务必在快照内，由停用兜底放行；
-      // 读到 true ⇒ 本次登记可能正落在「快照之后、clear 之前」，既不在快照里、条目又被 clear 抹掉，而停用期
-      // 的 RegionScheduler 还可能把回调整个丢弃 ⇒ 该 RewriteTask 再无任何人 signalOnce，玩家永久卡在区块
-      // 加载界面。故这里自行解除登记并立即放行，返回 false 让调用方走「原包放行」分支（信号幂等，重复无害）。
-      if (stopping) {
-        pendingCaptures.remove(task);
-        timeout.cancel(false);
-        task.signalOnce();
-        return false;
-      }
-      // RegionScheduler：Paper 上落在主线程、Folia 上落在该区块所属区域线程（同一套 API，无需分支）。
-      // 跨区域读取失败会由 provider 按缺失策略降级。
-      Bukkit.getRegionScheduler().execute(getPlugin(), world, task.chunkX(), task.chunkZ(), capture);
-      return true;
+      Bukkit.getRegionScheduler().execute(getPlugin(), world, task.chunkX(), task.chunkZ(), () -> {
+        if (!pendingCaptures.claim(task)) {
+          return;
+        }
+        try {
+          if (canPrepareRewrite(task)) {
+            neighborProvider.capture(world, task.chunkX(), task.chunkZ());
+          }
+        } catch (Throwable throwable) {
+          logThrottled("邻区块贴边快照抓取失败，已按缺失策略降级", throwable);
+        } finally {
+          // 抓取期间也可能超时，入池前必须再检查一次。
+          submitRewrite(task, accessor, timeout);
+        }
+      });
     } catch (Throwable throwable) {
-      pendingCaptures.remove(task);
+      if (pendingCaptures.claim(task)) {
+        submitRewrite(task, accessor, timeout);
+      }
       logThrottled("邻区块抓取调度失败，已按缺失策略降级", throwable);
-      return false;
     }
   }
 
@@ -1599,15 +1516,7 @@ public final class ProtocolLibAsyncListener extends PacketAdapter {
 
   /** 使某个世界的缓存整体失效（世界卸载时调用），同时清掉该世界的显形结构。 */
   public void invalidateWorld(String worldName) {
-    // 先放行并摘除该世界「已交给区域调度器、尚未入池」的抓取任务：世界卸载后这些回调可能永不执行
-    // （看门狗到点会放行封包，但登记本身也得有出口，否则整条 PacketEvent 引用链滞留到停用）。
-    for (RewriteTask pending : Set.copyOf(pendingCaptures)) {
-      if (worldName == null || !worldName.equals(pending.worldName())) {
-        continue;
-      }
-      pendingCaptures.remove(pending);
-      pending.releaseOnTimeout();
-    }
+    pendingCaptures.invalidateWorld(worldName);
     cache.invalidateWorld(worldName);
     if (neighborProvider != null) {
       neighborProvider.invalidateWorld(worldName);

@@ -8,6 +8,7 @@ import com.github.retrooper.packetevents.protocol.world.states.enums.Type;
 import com.github.retrooper.packetevents.protocol.world.states.type.StateType;
 import com.github.retrooper.packetevents.protocol.world.states.type.StateTypes;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.BitSet;
 import java.util.Collection;
 import java.util.EnumSet;
@@ -167,36 +168,27 @@ public final class BlockStateRegistry implements RegistryAccessor {
     Set<String> nonOccludingOverrides = OcclusionRules.normalizeAll(extraNonOccluding);
 
     ClientVersion version = PacketEvents.getAPI().getServerManager().getVersion().toClientVersion();
-    Probe probe = probeStates(version);
-    int count = probe.stateCount();
-    int width = ceilLog2(count);
-    if (probe.uncertain()) {
-      // 扫到上限仍存在有效状态：无法确定映射是否更大 → 位宽宁大不小（宁可多占几 bit，绝不漏判高位状态）
-      width = Math.max(width, ceilLog2(MAX_STATE_SCAN));
-      warnUncertainProbe(count, width, logger);
-    }
-
-    // 位图容量按探测上限建，而不是按 vanilla 状态数：自定义方块（CraftEngine 等）的 id 会超出 vanilla 映射，
-    // 按 count 建会让 targets.get(id) 越界、调色板解码失败，最终整块 fail-open。
-    BitSet airStates = new BitSet(MAX_STATE_SCAN);
-    BitSet fluidStates = new BitSet(MAX_STATE_SCAN);
-    BitSet occludingStates = new BitSet(MAX_STATE_SCAN);
-    // 实体口径 = 逐状态真值（不含 extra-* 覆盖）；与伪装口径同源，仅差覆盖表。
-    BitSet entityOccludingStates = new BitSet(MAX_STATE_SCAN);
+    // 一次遍历同时探测最大有效 id 和建表。BitSet 按有效位增长，调色板容量仍由 paletteCapacity 决定。
+    int count = 0;
+    BitSet airStates = new BitSet();
+    BitSet fluidStates = new BitSet();
+    BitSet occludingStates = new BitSet();
+    BitSet entityOccludingStates = new BitSet();
     int truthCount = 0;
     int fallbackCount = 0;
     int overrideHitCount = 0;
     int driftCount = 0;
     Set<String> fallbackNames = new LinkedHashSet<>();
-    // 「方块名 → 全部状态 id」收集器（构建期一次性；见 stateIdsByBlock 的说明）
-    Map<String, List<Integer>> idsByName = new HashMap<>();
+    Map<String, StateIds> idsByName = new HashMap<>();
 
-    for (int id = 0; id < count; id++) {
+    // 不能在首个空洞处停止，否则可能遗漏高位状态并低估直接格式的位宽。
+    for (int id = 0; id < MAX_STATE_SCAN; id++) {
       // 空洞 id（映射异常）本身不是有效状态：直接跳过，不参与任何位图
       WrappedBlockState state = getByGlobalIdOrNull(version, id);
       if (state == null) {
         continue;
       }
+      count = id + 1;
       StateType type = state.getType();
       String name = type.getName();
 
@@ -232,24 +224,25 @@ public final class BlockStateRegistry implements RegistryAccessor {
         driftCount++; // 只有覆盖表能造成伪装/实体口径分歧
       }
       String key = OcclusionRules.normalize(name);
-      idsByName.computeIfAbsent(key, ignored -> new ArrayList<>()).add(id);
+      idsByName.computeIfAbsent(key, ignored -> new StateIds()).add(id);
       if (occludingOverrides.contains(key) || nonOccludingOverrides.contains(key)) {
         overrideHitCount++; // 该状态命中用户覆盖表（判定以覆盖表为准）
       }
     }
 
+    if (count == 0) {
+      throw new IllegalStateException("方块状态映射异常：在 0.." + (MAX_STATE_SCAN - 1)
+          + " 内探测不到任何有效状态，请检查 PacketEvents 版本是否匹配服务端");
+    }
+    int width = ceilLog2(count);
+    if (count == MAX_STATE_SCAN) {
+      warnUncertainProbe(count, width, logger);
+    }
+
     List<String> fallbackNameList = new ArrayList<>(fallbackNames);
     fallbackNameList.sort(String::compareTo);
-    // 冻结为「名称 → int[]」，运行期只读、无装箱
     Map<String, int[]> stateIdsByBlock = new HashMap<>(idsByName.size() * 2);
-    for (Map.Entry<String, List<Integer>> entry : idsByName.entrySet()) {
-      List<Integer> collected = entry.getValue();
-      int[] array = new int[collected.size()];
-      for (int i = 0; i < array.length; i++) {
-        array[i] = collected.get(i);
-      }
-      stateIdsByBlock.put(entry.getKey(), array);
-    }
+    idsByName.forEach((name, ids) -> stateIdsByBlock.put(name, ids.finish()));
     return new BlockStateRegistry(count, width, airStates, fluidStates, occludingStates,
         EntityOcclusionTable.build(entityOccludingStates),
         truthCount, fallbackCount, overrideHitCount, driftCount, List.copyOf(fallbackNameList),
@@ -430,37 +423,21 @@ public final class BlockStateRegistry implements RegistryAccessor {
     }
   }
 
-  /** 探测结果：覆盖范围（实际最大有效 id + 1）与「是否无法确定上限」。 */
-  private record Probe(int stateCount, boolean uncertain) {
-  }
+  /** 构建期按映射遍历顺序追加状态 id，避免为每个状态装箱，完成后仅保留紧凑的 int[]。 */
+  private static final class StateIds {
+    private int[] ids = new int[1];
+    private int size;
 
-  /**
-   * 扫描整个 id 区间，取<b>实际最大有效 id</b>（空洞处跳过并继续向后），据此给出覆盖范围。
-   *
-   * <p><b>刻意不早停</b>：早停会在「第一个空洞」处误判结束，使统计偏小、位宽偏小——正是本次要修的缺陷。
-   *
-   * @return 覆盖范围（最大有效 id + 1）与「扫满上限仍未确定上限」标记
-   */
-  private static Probe probeStates(ClientVersion version) {
-    int maxValidId = -1;
-    for (int id = 0; id < MAX_STATE_SCAN; id++) {
-      if (isValidState(version, id)) {
-        maxValidId = id;
+    void add(int id) {
+      if (size == ids.length) {
+        ids = Arrays.copyOf(ids, size * 2);
       }
+      ids[size++] = id;
     }
 
-    if (maxValidId < 0) {
-      throw new IllegalStateException("方块状态映射异常：在 0.." + (MAX_STATE_SCAN - 1)
-          + " 内探测不到任何有效状态，请检查 PacketEvents 版本是否匹配服务端");
+    int[] finish() {
+      return size == ids.length ? ids : Arrays.copyOf(ids, size);
     }
-    int stateCount = maxValidId + 1;
-    // 扫满上限仍存在有效状态：无法确定映射是否更大 → 交由调用方保守放大位宽（宁大不小）
-    return new Probe(stateCount, stateCount >= MAX_STATE_SCAN);
-  }
-
-  /** id 处是否为有效状态（未越界、且未落在空洞）：取回状态的 globalId 必须等于 id。 */
-  private static boolean isValidState(ClientVersion version, int id) {
-    return getByGlobalIdOrNull(version, id) != null;
   }
 
   /** 取 id 对应的状态；越界或落在空洞（返回状态的 globalId 不等于 id）时返回 {@code null}，绝不误取。 */

@@ -11,17 +11,15 @@ import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
 import java.util.LinkedHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLongArray;
 import java.util.logging.Logger;
 import net.mikumc.mikuxraynet.config.AntiXrayConfig;
 
 /**
  * 单个区域缓存文件（{@code r.<regionX>.<regionZ>.b_linear}）的读写句柄，格式见 {@link BufferedLinearV3Format}。
  *
- * <p><b>线程纪律</b>：除 {@link #compact} 外，所有方法都只在 {@link DiskCacheStore} 的<b>磁盘线程</b>上调用
- * （该线程上单线程串行），因此这些路径之间不做额外的线程安全处理。{@link #compact} 例外——它跑在
- * {@link DiskCacheStore} 的<b>独立压缩线程</b>上，两个线程靠 {@link #compacting} 标志互斥：
- * 磁盘线程在把压缩任务交付出去之前调 {@link #beginCompact()} 置位，此后磁盘线程的每个入口都自行避让
- * （fail-open），压缩线程跑完时清位（volatile，充当 release）。因此同一时刻只有一个线程触碰本对象的状态。
+ * <p><b>线程纪律</b>：磁盘线程串行修改句柄。整文件压缩期间由压缩线程独占，
+ * 交付前置 {@link #compacting}，结果回到磁盘线程后才解除，期间读写、关闭和计数全部避让。
  *
  * <p><b>内存纪律</b>：bucket 按需（懒）加载，并用一个受 {@code bucketCacheSize} 限制的 LRU 持有
  * 已加载槽位；被淘汰的脏 bucket 会先落盘再释放，因此内存占用有界且不会丢写入。
@@ -74,10 +72,7 @@ final class RegionFile implements AutoCloseable {
   /**
    * 单次 {@link #compact} 允许累计解压的原始字节<b>保底预算</b>（256 MiB）。
    *
-   * <p>压缩要先把全部槽位记录载入内存（见 {@link #compact} 的内存尖峰说明）。即便每条记录都通过了
-   * {@link #MAX_RAW_LENGTH_RATIO} 钳制，全部记录叠加仍可能很大，因此对「累计解压字节」设一道总量闸。
-   * 256 MiB 是历史取值，现在只作为<b>下限</b>：真实预算按「配置允许的单文件上限」放大，见
-   * {@link #MAX_COMPACT_TOTAL_RAW}。
+   * <p>压缩逐槽解压并写入临时文件。累计预算限制单轮工作量，避免异常文件持续占用压缩线程。
    */
   private static final long MAX_COMPACT_TOTAL_RAW_FLOOR = 256L * 1024 * 1024;
 
@@ -151,6 +146,9 @@ final class RegionFile implements AutoCloseable {
   private final BufferedLinearV3Format.Entry[][] slots =
       new BufferedLinearV3Format.Entry[BufferedLinearV3Format.BUCKET_COUNT][];
   private final boolean[] dirty = new boolean[BufferedLinearV3Format.BUCKET_COUNT];
+  // 0x06 每槽一条记录。仅文件拥有线程写，提交线程在满额时用它跳过新槽的编码。
+  private final AtomicLongArray occupied =
+      new AtomicLongArray((BufferedLinearV3Format.BUCKET_COUNT + 63) >>> 6);
   // 未配置单文件限额时不建表；已落盘的槽位在脏标记清除时同步归还额度。
   private long[] pendingBucketBytes;
   private long pendingBytes;
@@ -191,7 +189,7 @@ final class RegionFile implements AutoCloseable {
    * {@code DiskCacheStore} 的双线程模型），而本类的其余状态仍由磁盘线程独占。为了让两个线程<b>互斥</b>
    * 地访问本对象，磁盘线程在把压缩任务交给压缩线程之前先调 {@link #beginCompact()} 置位，此后磁盘线程的
    * 所有入口（读 / 写 / 落盘 / 清理 / 计数）一律先看这个标志并<b>直接避让</b>（fail-open：读视为未命中、
-   * 写视为跳过）。volatile 保证「压缩线程的写入」对随后读到 {@code false} 的磁盘线程可见。
+   * 写视为跳过）。磁盘线程收到压缩任务回投后再解除标记，继续处理对应的写入、计数和关闭。
    */
   private volatile boolean compacting;
   private boolean closed;
@@ -238,7 +236,7 @@ final class RegionFile implements AutoCloseable {
    * 正在写这个区域文件</b>；若照旧按「可用」放行，新旧两个实例就会同时往同一个文件追加记录，交错时写出
    * 半截记录（bucket 整块追加，交错的写入无法解析），整份缓存随之不可读。因此这里与「被其它进程占用」
    * 走<b>同一条降级路径</b>（读未命中、写跳过），区别只在于一次性的提示文案
-   * （见 {@link #warnLockUnavailableOnce(boolean)}）：旧实例退出后重启即可恢复。
+   * （见 {@link #warnLockUnavailableOnce(boolean)}）。存储层在退避到期后重新取锁。
    *
    * <p>判定依据：{@code FileLock} 的重叠检测在同一 JVM 内以文件为键，抛此异常即证明锁属于本进程的另一个
    * 句柄；跨进程占用只会让 {@code tryLock()} 返回 {@code null}（或抛其它异常）。
@@ -279,8 +277,7 @@ final class RegionFile implements AutoCloseable {
     if (sameJvm) {
       if (SELF_HELD_WARNING.compareAndSet(false, true)) {
         LOGGER.warning("磁盘缓存区域文件仍被同一 JVM 内的旧实例持锁（上一次 /reload 的旧实例尚未退出），"
-            + "本实例对它的磁盘缓存已停用（读视为未命中、写被跳过，功能不受影响）；"
-            + "两个实例同时写同一文件会写出半截记录，因此停用是刻意为之，旧实例退出后重启即可恢复");
+            + "该文件的缓存暂时停用，退避到期后将重新尝试取锁");
       }
       return;
     }
@@ -427,8 +424,7 @@ final class RegionFile implements AutoCloseable {
     file.lock = hold.lock();
     try {
       if (corruption != null) {
-        // 就地重建：清索引 + 重写头部与全零偏移表。append-only 布局下数据区从 DATA_AREA_OFFSET 起
-        // 被后续追加覆盖，无需截断文件，也就无需删除/替换文件（Windows 上删除还可能因占用失败）。
+        // 重建后清掉旧数据区，保持物理长度与单文件预算一致。
         file.resetIndex();
         file.writeHeaderAndEmptyTable();
         file.rebuiltOnOpen = true;
@@ -469,6 +465,7 @@ final class RegionFile implements AutoCloseable {
     writeFully(channel, ByteBuffer.wrap(BufferedLinearV3Format.encodeHeader(hashSeed, compression)), 0L);
     writeFully(channel, ByteBuffer.wrap(BufferedLinearV3Format.encodePosTable(positions)),
         BufferedLinearV3Format.POS_TABLE_OFFSET);
+    channel.truncate(BufferedLinearV3Format.DATA_AREA_OFFSET);
     channel.force(false);
     this.fileSize = BufferedLinearV3Format.DATA_AREA_OFFSET;
   }
@@ -492,6 +489,9 @@ final class RegionFile implements AutoCloseable {
 
   /** 清空内存索引与槽位表（<b>不写盘</b>）：供「结构损坏就地重建」与「压缩方案迁移」共用。 */
   private void resetIndex() {
+    for (int i = 0; i < occupied.length(); i++) {
+      occupied.set(i, 0L);
+    }
     for (int bucket = 0; bucket < BufferedLinearV3Format.BUCKET_COUNT; bucket++) {
       positions[bucket] = 0L;
       bucketSizes[bucket] = 0L;
@@ -544,28 +544,20 @@ final class RegionFile implements AutoCloseable {
       long offset = table[bucket];
       positions[bucket] = offset;
       bucketSizes[bucket] = 0L;
-      if (offset < BufferedLinearV3Format.DATA_AREA_OFFSET
-          || offset + 8L > size) {
-        positions[bucket] = 0L;
+      if (offset == 0L) {
         continue;
       }
       try {
-        byte[] lengths = readAt(channel, offset, 8);
-        ByteBuffer buffer = ByteBuffer.wrap(lengths);
-        int rawLength = buffer.getInt();
-        int compressedLength = buffer.getInt();
-        if (compressedLength <= 0 || offset + 8L + compressedLength > size) {
+        RecordHeader header = readRecordHeader(offset);
+        if (header == null) {
           positions[bucket] = 0L;
           continue;
         }
-        bucketSizes[bucket] = 8L + compressedLength;
+        bucketSizes[bucket] = RECORD_HEADER_SIZE + header.compressedLength();
         live += bucketSizes[bucket];
-        // 复用上面这两个字段（原本 rawLength 被直接丢弃）：口径与 countEntriesOnDisk 完全一致
-        //（rawLength 体积 sanity + declaredEntryCount），因此两条路径算出的条目数必然相同。
-        if (rawLengthWithinFileBudget(rawLength)
-            && BufferedLinearV3Format.declaredEntryCount(rawLength) > 0) {
-          entries++;
-        }
+        int count = BufferedLinearV3Format.declaredEntryCount(header.rawLength());
+        setOccupied(bucket, count != 0);
+        entries += count;
       } catch (CorruptFileException truncatedRecord) {
         // 只有「记录头被截断」才丢这一个桶（结构损坏，fail-open 到该桶）；
         // 普通通道 IOException 是环境故障，必须上抛：在循环里吞掉会让本次打开带着一份
@@ -628,15 +620,13 @@ final class RegionFile implements AutoCloseable {
    * 把「本文件归压缩线程独占」<b>在交付压缩任务之前</b>置位（由磁盘线程调用）。
    *
    * <p>顺序是关键：置位必须发生在提交任务<b>之前</b>，这样「磁盘线程后续的任何操作都会看到 true 并避让」
-   * 与「压缩线程开始改写状态」之间不存在窗口。执行完 {@link #compact} 后由它自己清除（见其 finally），
-   * 即「压缩线程写状态 → 清标志（volatile 写）」对随后读到 false 的磁盘线程构成 release/acquire，
-   * 磁盘线程因此能看到压缩的全部结果。
+   * 与「压缩线程开始改写状态」之间不存在窗口。压缩结果回到磁盘线程后才清除标志。
    */
   void beginCompact() {
     compacting = true;
   }
 
-  /** 解除「压缩独占」标志（{@link #compact} 的 finally 调用；交付压缩任务失败时也由调用方调用）。 */
+  /** 由取得独占权的线程在收尾时解除标志。 */
   void endCompact() {
     compacting = false;
   }
@@ -648,12 +638,26 @@ final class RegionFile implements AutoCloseable {
    * 因此不需要「只解析槽位表」的中间表示。
    */
   private BufferedLinearV3Format.Entry readSlot(int bucket, int slot) {
-    BufferedLinearV3Format.Entry[] bucketSlots = slots[bucket];
-    if (bucketSlots != null) {
-      loaded.get(bucket);
-      return bucketSlots[slot];
+    try {
+      return ensureLoaded(bucket)[slot];
+    } catch (IOException unavailable) {
+      return null; // 不缓存暂时的读取失败，下次可重试。
     }
-    return ensureLoaded(bucket)[slot];
+  }
+
+  boolean occupiesSlot(int chunkIndex) {
+    int bucket = bucketIndex(chunkIndex);
+    return (occupied.get(bucket >>> 6) & (1L << (bucket & 63))) != 0L;
+  }
+
+  private void setOccupied(int bucket, boolean present) {
+    int word = bucket >>> 6;
+    long mask = 1L << (bucket & 63);
+    long current = occupied.get(word);
+    long next = present ? current | mask : current & ~mask;
+    if (current != next) {
+      occupied.set(word, next);
+    }
   }
 
   // ------------------------------------------------------------------ 写
@@ -663,7 +667,7 @@ final class RegionFile implements AutoCloseable {
    *
    * @return true 表示覆盖了已有条目
    */
-  boolean put(int chunkIndex, BufferedLinearV3Format.Entry entry) {
+  boolean put(int chunkIndex, BufferedLinearV3Format.Entry entry) throws IOException {
     if (lockUnavailable) {
       return false; // 该文件归其它进程所有：跳过写（不落盘、不报错），交给上层
     }
@@ -675,14 +679,15 @@ final class RegionFile implements AutoCloseable {
     int bucket = bucketIndex(chunkIndex);
     BufferedLinearV3Format.Entry[] bucketSlots = ensureLoaded(bucket);
     int slot = slotInBucket(chunkIndex);
-    boolean replaced = bucketSlots[slot] != null;
+    boolean replaced = occupiesSlot(chunkIndex);
+    setOccupied(bucket, true);
     bucketSlots[slot] = entry;
     setDirty(bucket, true);
     return replaced;
   }
 
   /** 文件的实际长度，加上本次覆盖后仍待追加的所有记录。 */
-  long projectedFileSizeAfterPut(int chunkIndex, int payloadLength) {
+  long projectedFileSizeAfterPut(int chunkIndex, int payloadLength) throws IOException {
     int target = bucketIndex(chunkIndex);
     ensureLoaded(target); // LRU 可能在这里先写出别的脏槽。
     if (pendingBucketBytes == null) {
@@ -738,6 +743,7 @@ final class RegionFile implements AutoCloseable {
       return false;
     }
     bucketSlots[slot] = null;
+    setOccupied(bucket, false);
     setDirty(bucket, true);
     return true;
   }
@@ -834,192 +840,129 @@ final class RegionFile implements AutoCloseable {
       writeHeaderAndEmptyTable();
     }
 
-    byte[] raw = BufferedLinearV3Format.encodeBucket(slots[bucket], hashSeed);
-    if (raw == null) {
-      // 该桶里有负载超过 MAX_PAYLOAD_SIZE 的条目：读侧必然把它判成损坏（槽位当空），写出去只是白占空间。
-      // 直接按「本次未能落盘」返回 false，由调用方保留脏标记、下次再试（调用方会拒写这类负载，正常不触发）。
+    long offset = fileSize;
+    int size = writeRecord(channel, offset, slots[bucket]);
+    if (size == 0) {
       return false;
     }
-    // 必须按本文件头部声明的方案压缩（不能用全局 currentCompression）：否则头与数据错配、读回整桶丢失
-    byte[] compressed = BufferedLinearV3Format.compress(raw, compression);
-    ByteBuffer buffer = ByteBuffer.allocate(8 + compressed.length);
-    buffer.putInt(raw.length);
-    buffer.putInt(compressed.length);
-    buffer.put(compressed);
-    buffer.flip();
-
-    long offset = fileSize;
-    writeFully(channel, buffer, offset);
-
-    liveBytes -= bucketSizes[bucket];
-    bucketSizes[bucket] = 8L + compressed.length;
-    liveBytes += bucketSizes[bucket];
+    liveBytes += size - bucketSizes[bucket];
+    bucketSizes[bucket] = size;
     positions[bucket] = offset;
-    fileSize = offset + bucketSizes[bucket];
-    return true; // dirty 的清除交给调用方在偏移表写成功之后，见方法说明
+    fileSize += size;
+    return true;
+  }
+
+  /** 追加和压缩共用相同的记录头、哈希种子以及本文件声明的压缩方案。 */
+  private int writeRecord(FileChannel out, long offset, BufferedLinearV3Format.Entry[] entries)
+      throws IOException {
+    byte[] raw = BufferedLinearV3Format.encodeBucket(entries, hashSeed);
+    if (raw == null) {
+      return 0;
+    }
+    byte[] compressed = BufferedLinearV3Format.compress(raw, compression);
+    ByteBuffer buffer = ByteBuffer.allocate(RECORD_HEADER_SIZE + compressed.length);
+    buffer.putInt(raw.length).putInt(compressed.length).put(compressed).flip();
+    writeFully(out, buffer, offset);
+    return buffer.limit();
+  }
+
+  /** 已提交的完整索引所含条目数，以及本次过滤丢弃的条目数。 */
+  record Compaction(int kept, int dropped) {
+  }
+
+  /** 在当前线程执行完整的独占周期。异步压缩由存储层在磁盘线程上交接所有权。 */
+  int compact(EntryFilter keep) throws IOException {
+    beginCompact();
+    try {
+      Compaction result = compactExclusive(keep);
+      return result == null ? 0 : result.dropped();
+    } finally {
+      endCompact();
+    }
   }
 
   /**
-   * 整文件重写，丢弃 {@code keep} 判定为不需要的条目；返回丢弃的条目数。
-   *
-   * <p><b>内存尖峰</b>：本方法先把<b>全部 {@code BUCKET_COUNT} 条槽位记录（共 1024 个区块）</b>的条目一次性
-   * {@link #ensureLoaded} 进内存（{@code all} 数组持引用，加载后即使 LRU 淘汰也不释放），峰值内存约等于「整文件的未压缩负载」——
-   * 满文件（16MB 压缩）时可达数十~上百 MB 级。这是刻意的取舍：压缩必须以「整文件一致」为前提，
-   * 不能边读边写（读着旧文件、写着新文件会踩坏尚未搬完的 bucket）。内存护栏由两层上游限制兜底：
-   * {@code max-file-size-mb}（单文件上限）与 {@code compact-per-pass}（每轮最多几个文件）。
-   *
-   * <p><b>写入放大</b>：追加写路径是 append-only——同一条目被反复 {@link #put} 时，每次都会在文件尾
-   * 追加一个新副本（旧副本变垃圾）；垃圾只有占比过半（{@code DiskCacheStore} 的阈值）才触发本方法，
-   * 触发后<b>整个文件的活动数据</b>会被重写一遍。因此「写入放大 = 最多约 2 倍」：一条数据最多被
-   * 写两次（一次追加 + 一次随压缩重写）。把压缩阈值从「每次落盘」放宽到「垃圾过半」，正是用
-   * 可控的放大换掉高频整文件重写。
-   *
-   * <p><b>线程归属</b>：本方法由 {@code DiskCacheStore} 的<b>压缩线程</b>调用（而非磁盘线程）。
-   * 调用方必须在交付之前调 {@link #beginCompact()} 置独占标志，本方法的 finally 会清掉它；
-   * 这段时间内磁盘线程对本对象的任何入口都自行避让（见 {@link #isCompacting()}）。
+   * 压缩线程独占期间逐槽从原文件读出并写入临时文件，冷槽不进入 LRU。
+   * 只有替换成功后才发布新索引并清脏。跳过压缩时返回 null，原文件及内存状态不变。
    */
-  int compact(EntryFilter keep) throws IOException {
-    // 任何 return 都必须经 finally 的 endCompact()：调用方（DiskCacheStore#startCompact）是
-    // 「先 beginCompact()、再提交本任务」的，若这里在置位之前早退，compacting 会永久停在 true ——
-    // 之后 get 恒 null、put/flush/close/countEntries 全部避让、removeAndClose 直接 return（句柄永不关闭），
-    // 且 evictRegionFilesIfNeeded 的「未摘除即放弃」兜底会让后续每次新开文件都不再淘汰别人（open 表无界增长）。
-    // 故先无条件置位（重入无害），早退也走 finally。
-    compacting = true;
+  Compaction compactExclusive(EntryFilter keep) throws IOException {
+    if (lockUnavailable) {
+      return null;
+    }
+    Path temp = path.resolveSibling(path.getFileName() + ".tmp");
+    long[] newPositions = new long[positions.length];
+    long[] newSizes = new long[bucketSizes.length];
+    long offset = BufferedLinearV3Format.DATA_AREA_OFFSET;
+    long rawBytes = 0L;
+    int kept = 0;
+    int dropped = 0;
+    boolean moved = false;
     try {
-      if (lockUnavailable) {
-        return 0; // 该文件归其它进程所有：跳过整文件重写（不落盘、不报错）
-      }
-      BufferedLinearV3Format.Entry[][] all =
-          new BufferedLinearV3Format.Entry[BufferedLinearV3Format.BUCKET_COUNT][];
-      // 累计解压字节的记账数组：即使每条记录都过了 rawLength 钳制，全部记录叠加仍可能过大，
-      // 因此再加一道总量闸。超限时<b>放弃本次压缩</b>而不是抛异常：抛异常会让调用方
-      // （DiskCacheStore#finishCompact）关闭句柄并丢弃脏数据，而垃圾一条也没回收，下一轮维护又会重新
-      // 解压到超限、再次失败——文件永远回收不掉。放弃则只做「复位」：compact 的 finally 清掉 compacting，
-      // 句柄、内存态与脏数据原样保留，缓存读写与数据完整性都不受影响；垃圾留到配置调小、文件变小或
-      // 条目过期之后再回收（此时同样只打一次 WARN，见 warnCompactBudgetOnce）。
-      long[] compactRawBudget = {0L};
-      for (int bucket = 0; bucket < BufferedLinearV3Format.BUCKET_COUNT; bucket++) {
-        // 先按桶头声明的原始长度做预算预判，再解压：旧实现是「先 ensureLoaded（解压）再判超」，
-        // 一旦超限就已经把 ~1.28 GiB 的 payload 全部常驻内存，压缩被放弃而垃圾一条没回收，
-        // 下一轮维护再来一次（大配置下变成周期性巨量分配）。预判只多一次 8 字节桶头读（不触发解压）。
-        long estimate = estimateRawBytes(bucket);
-        if (compactRawBudget[0] + estimate > MAX_COMPACT_TOTAL_RAW) {
-          warnCompactBudgetOnce(compactRawBudget[0] + estimate);
-          return 0;
-        }
-        all[bucket] = ensureLoaded(bucket, compactRawBudget);
-        if (compactRawBudget[0] > MAX_COMPACT_TOTAL_RAW) {
-          warnCompactBudgetOnce(compactRawBudget[0]);
-          return 0;
-        }
-      }
-
-      int dropped = 0;
-      if (keep != null) {
-        for (int bucket = 0; bucket < all.length; bucket++) {
-          for (int slot = 0; slot < all[bucket].length; slot++) {
-            if (all[bucket][slot] != null
-                && !keep.keep(bucket << BufferedLinearV3Format.BUCKET_SHIFT | slot, all[bucket][slot])) {
-              all[bucket][slot] = null;
-              dropped++;
+      try (FileChannel out = FileChannel.open(temp, StandardOpenOption.CREATE,
+          StandardOpenOption.WRITE, StandardOpenOption.TRUNCATE_EXISTING)) {
+        for (int bucket = 0; bucket < positions.length; bucket++) {
+          BufferedLinearV3Format.Entry[] entries = slots[bucket];
+          if (entries == null) {
+            RecordHeader header = readRecordHeader(positions[bucket]);
+            if (header == null) {
+              continue;
             }
+            rawBytes += header.rawLength();
+            if (rawBytes > MAX_COMPACT_TOTAL_RAW) {
+              warnCompactBudgetOnce(rawBytes);
+              return null;
+            }
+            entries = readRecord(positions[bucket], header);
           }
-        }
-      }
-
-      Path temp = path.resolveSibling(path.getFileName() + ".tmp");
-      long[] newPositions = new long[BufferedLinearV3Format.BUCKET_COUNT];
-      long[] newSizes = new long[BufferedLinearV3Format.BUCKET_COUNT];
-      long offset = BufferedLinearV3Format.DATA_AREA_OFFSET;
-
-      try (FileChannel out = FileChannel.open(temp,
-          StandardOpenOption.CREATE, StandardOpenOption.WRITE, StandardOpenOption.TRUNCATE_EXISTING)) {
-        for (int bucket = 0; bucket < all.length; bucket++) {
-          if (isEmpty(all[bucket])) {
+          // 0x06 每条记录仅一个槽。过滤时不得清空共享数组，写盘失败仍需读到原条目。
+          if (entries[0] == null) {
             continue;
           }
-          byte[] raw = BufferedLinearV3Format.encodeBucket(all[bucket], hashSeed);
-          if (raw == null) {
-            // 该桶含超限负载（读侧本就判损坏）：压缩时直接丢弃，别把它搬进新文件继续占位
+          if (keep != null && !keep.keep(bucket, entries[0])) {
             dropped++;
             continue;
           }
-          // 与 flushBucket 同口径：按本文件声明的方案压缩，压缩回收不改变文件的压缩方案
-          byte[] compressed = BufferedLinearV3Format.compress(raw, compression);
-          ByteBuffer buffer = ByteBuffer.allocate(8 + compressed.length);
-          buffer.putInt(raw.length);
-          buffer.putInt(compressed.length);
-          buffer.put(compressed);
-          buffer.flip();
-          writeFully(out, buffer, offset);
+          int size = writeRecord(out, offset, entries);
+          if (size == 0) {
+            throw new IOException("压缩时区域缓存记录超长，槽位 " + bucket);
+          }
           newPositions[bucket] = offset;
-          newSizes[bucket] = 8L + compressed.length;
-          offset += newSizes[bucket];
+          newSizes[bucket] = size;
+          offset += size;
+          kept++;
         }
-        // 头部沿用本文件声明的方案（不是 currentCompression）：压缩回收只重排数据，不改变压缩方案
         writeFully(out, ByteBuffer.wrap(BufferedLinearV3Format.encodeHeader(hashSeed, compression)), 0L);
         writeFully(out, ByteBuffer.wrap(BufferedLinearV3Format.encodePosTable(newPositions)),
             BufferedLinearV3Format.POS_TABLE_OFFSET);
         out.force(true);
-      } catch (IOException exception) {
-        deleteQuietly(temp);
-        throw exception;
-      } catch (RuntimeException | Error exception) {
-        // 写盘路径上的 unchecked 异常同样会留下 .tmp 孤儿文件，必须一并清理后原样上抛。
-        // 拆成两个 catch 而不是多捕获：本方法只声明 throws IOException，多捕获里的
-        // `throw exception` 依赖「精确重抛」分析，拆开写语义完全等价且不依赖该规则。
-        deleteQuietly(temp);
-        throw exception;
       }
-
+      channel.close();
       try {
-        channel.close();
-        try {
-          Files.move(temp, path, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
-        } catch (IOException atomicFailure) {
-          // 原子移动不被支持（AtomicMoveNotSupportedException）或失败：退回普通替换移动
-          Files.move(temp, path, StandardCopyOption.REPLACE_EXISTING);
-        }
-      } catch (IOException failure) {
-        // 关闭旧通道或替换失败：目标文件保持原样（未被替换），但 temp 会残留成孤儿文件——失败路径必须
-        // 清理它，否则每次压缩失败都在磁盘上留一个废弃的 .tmp（虽有启动期兜底扫描，但不该依赖它）。
-        // 只删 temp、绝不触碰 path，保证「不破坏原文件」；把 channel.close() 与 move 收拢进同一清理路径，
-        // 避免「关闭通道抛异常」时既漏删 temp、又漏掉句柄失效的收尾。
-        deleteQuietly(temp);
-        throw failure;
+        Files.move(temp, path, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+      } catch (java.nio.file.AtomicMoveNotSupportedException unsupported) {
+        Files.move(temp, path, StandardCopyOption.REPLACE_EXISTING);
       }
-      reopenChannel();
-
-      for (int bucket = 0; bucket < all.length; bucket++) {
-        positions[bucket] = newPositions[bucket];
-        bucketSizes[bucket] = newSizes[bucket];
-        setDirty(bucket, false);
+      moved = true;
+    } finally {
+      if (!moved) {
+        deleteQuietly(temp);
+      }
+    }
+    reopenChannel();
+    for (int bucket = 0; bucket < positions.length; bucket++) {
+      positions[bucket] = newPositions[bucket];
+      bucketSizes[bucket] = newSizes[bucket];
+      setDirty(bucket, false);
+      setOccupied(bucket, newPositions[bucket] != 0L);
+      if (positions[bucket] == 0L && slots[bucket] != null) {
+        slots[bucket] = null;
         loaded.remove(bucket);
       }
-      slotsLoad(all);
-      // 整文件已按本文件声明的方案重写（头部 + 全部 bucket 都是 compression），方案字段保持不变
-      fileSize = offset;
-      liveBytes = offset - BufferedLinearV3Format.DATA_AREA_OFFSET;
-      garbageBytes = 0L;
-      return dropped;
-    } finally {
-      // 顺序关键：先做压缩后的 LRU 收敛（可能落盘），再解除「压缩独占」标志。若先清标志，磁盘线程会
-      // 立刻恢复对该文件的读写，而此时收敛可能正在 flushBucket / 写偏移表——两个线程同时改同一份状态。
-      // 清标志（volatile 写）同时充当 release：随后读到 false 的磁盘线程能看到压缩与收敛的全部结果。
-      try {
-        evictIfNeededUnchecked(-1);
-      } finally {
-        endCompact();
-      }
     }
-  }
-
-  /** 压缩回收后把全部 bucket 放回 LRU（超限部分由随后的一次驱逐处理）。 */
-  private void slotsLoad(BufferedLinearV3Format.Entry[][] all) {
-    for (int bucket = 0; bucket < all.length; bucket++) {
-      slots[bucket] = all[bucket];
-      loaded.put(bucket, Boolean.FALSE);
-    }
+    fileSize = offset;
+    liveBytes = offset - BufferedLinearV3Format.DATA_AREA_OFFSET;
+    garbageBytes = 0L;
+    return new Compaction(kept, dropped);
   }
 
   // ------------------------------------------------------------------ 状态
@@ -1184,88 +1127,49 @@ final class RegionFile implements AutoCloseable {
     return chunkIndex & (BufferedLinearV3Format.BUCKET_SIZE - 1);
   }
 
-  private static boolean isEmpty(BufferedLinearV3Format.Entry[] bucketSlots) {
-    if (bucketSlots == null) {
-      return true;
-    }
-    for (BufferedLinearV3Format.Entry entry : bucketSlots) {
-      if (entry != null) {
-        return false;
-      }
-    }
-    return true;
+  private static final int RECORD_HEADER_SIZE = Integer.BYTES * 2;
+
+  private record RecordHeader(int rawLength, int compressedLength) {
   }
 
-  private BufferedLinearV3Format.Entry[] ensureLoaded(int bucket) {
-    return ensureLoaded(bucket, null);
+  /** 打开、读取、计数及压缩共用边界判定。先校验剩余空间，避免损坏偏移相加时溢出。 */
+  private RecordHeader readRecordHeader(long offset) throws IOException {
+    if (offset < BufferedLinearV3Format.DATA_AREA_OFFSET || offset > fileSize - RECORD_HEADER_SIZE) {
+      return null;
+    }
+    ByteBuffer buffer = ByteBuffer.wrap(readAt(channel, offset, RECORD_HEADER_SIZE));
+    int rawLength = buffer.getInt();
+    int compressedLength = buffer.getInt();
+    // 单槽有效负载至多 16 MiB。即便压缩后略有膨胀，也不应按损坏的长度分配巨型数组。
+    if (!rawLengthWithinFileBudget(rawLength) || compressedLength <= 0
+        || compressedLength > BufferedLinearV3Format.MAX_RAW_SIZE
+        || compressedLength > fileSize - offset - RECORD_HEADER_SIZE) {
+      return null;
+    }
+    return new RecordHeader(rawLength, compressedLength);
   }
 
-  /**
-   * 预估某桶解压后占用的原始字节（只读 8 字节槽位头，<b>不解压</b>），供压缩总量闸在解压<b>之前</b>预判。
-   *
-   * @return 已常驻内存的桶返回 0（不增加新的内存尖峰）；空桶返回 0；桶头不可信时按 0 处理，
-   *         解压后的硬闸仍会在 {@link #compact} 里兜底
-   */
-  private long estimateRawBytes(int bucket) {
-    if (slots[bucket] != null) {
-      return 0L;
-    }
-    if (positions[bucket] <= 0L) {
-      return 0L;
-    }
+  /** 只有已完整读入的坏记录才降级为空槽。通道异常交给上层，尤其不能据此替换原文件。 */
+  private BufferedLinearV3Format.Entry[] readRecord(long offset, RecordHeader header)
+      throws IOException {
+    byte[] compressed = readAt(channel, offset + RECORD_HEADER_SIZE, header.compressedLength());
     try {
-      byte[] lengths = readAt(channel, positions[bucket], 8);
-      ByteBuffer buffer = ByteBuffer.wrap(lengths);
-      int rawLength = buffer.getInt();
-      int compressedLength = buffer.getInt();
-      if (rawLength > 0 && compressedLength > 0
-          && positions[bucket] + 8L + compressedLength <= fileSize
-          && rawLengthWithinFileBudget(rawLength)) {
-        return rawLength;
-      }
-    } catch (Throwable ignored) {
-      // 预判失败不影响正确性：解压后的硬闸仍会生效
+      byte[] raw = BufferedLinearV3Format.decompress(compressed, header.rawLength(), compression);
+      return BufferedLinearV3Format.decodeBucket(raw, hashSeed);
+    } catch (IOException | RuntimeException corrupt) {
+      return new BufferedLinearV3Format.Entry[BufferedLinearV3Format.BUCKET_SIZE];
     }
-    return 0L;
   }
 
-  /**
-   * 载入一个 bucket（必要时从磁盘解压）。
-   *
-   * @param compactRawBudget 非 {@code null} 时用于 {@link #compact} 的累计解压字节记账：每成功解压一个桶
-   *                         就把其声明原始长度累加进去，供调用方实施 {@link #MAX_COMPACT_TOTAL_RAW} 总量闸
-   */
-  private BufferedLinearV3Format.Entry[] ensureLoaded(int bucket, long[] compactRawBudget) {
+  private BufferedLinearV3Format.Entry[] ensureLoaded(int bucket) throws IOException {
     BufferedLinearV3Format.Entry[] bucketSlots = slots[bucket];
     if (bucketSlots != null) {
       loaded.get(bucket);
       return bucketSlots;
     }
-
-    bucketSlots = new BufferedLinearV3Format.Entry[BufferedLinearV3Format.BUCKET_SIZE];
-    if (positions[bucket] > 0L) {
-      try {
-        byte[] lengths = readAt(channel, positions[bucket], 8);
-        ByteBuffer buffer = ByteBuffer.wrap(lengths);
-        int rawLength = buffer.getInt();
-        int compressedLength = buffer.getInt();
-        if (rawLength > 0 && compressedLength > 0
-            && positions[bucket] + 8L + compressedLength <= fileSize
-            && rawLengthWithinFileBudget(rawLength)) {
-          if (compactRawBudget != null) {
-            // 只在「确实要按 rawLength 分配解压缓冲」时才计入（已常驻内存的桶不会走到这里）
-            compactRawBudget[0] += rawLength;
-          }
-          byte[] compressed = readAt(channel, positions[bucket] + 8L, compressedLength);
-          bucketSlots = BufferedLinearV3Format.decodeBucket(
-              BufferedLinearV3Format.decompress(compressed, rawLength, compression), hashSeed);
-        }
-      } catch (IOException | RuntimeException exception) {
-        // 结构损坏：整个 bucket 视为空（fail-open，绝不因此影响封包链路）
-        bucketSlots = new BufferedLinearV3Format.Entry[BufferedLinearV3Format.BUCKET_SIZE];
-      }
-    }
-
+    RecordHeader header = readRecordHeader(positions[bucket]);
+    bucketSlots = header == null ? new BufferedLinearV3Format.Entry[BufferedLinearV3Format.BUCKET_SIZE]
+        : readRecord(positions[bucket], header);
     slots[bucket] = bucketSlots;
     loaded.put(bucket, Boolean.FALSE);
     // 正在加载的 bucket 不得被本轮驱逐（否则返回给调用方的数组会变成孤儿、后续写入丢失）
@@ -1278,7 +1182,8 @@ final class RegionFile implements AutoCloseable {
    * 不满足即视为损坏/伪造头，由调用方 fail-open（该桶当空），<b>在分配任何解压缓冲之前</b>拦下。
    */
   private boolean rawLengthWithinFileBudget(int rawLength) {
-    return rawLength > 0 && (long) rawLength <= fileSize * MAX_RAW_LENGTH_RATIO;
+    return rawLength > 0 && rawLength <= BufferedLinearV3Format.MAX_RAW_SIZE
+        && (rawLength + MAX_RAW_LENGTH_RATIO - 1) / MAX_RAW_LENGTH_RATIO <= fileSize;
   }
 
   /**
@@ -1306,18 +1211,10 @@ final class RegionFile implements AutoCloseable {
         continue;
       }
       try {
-        byte[] lengths = readAt(channel, positions[bucket], 8);
-        ByteBuffer buffer = ByteBuffer.wrap(lengths);
-        int rawLength = buffer.getInt();
-        int compressedLength = buffer.getInt();
-        if (rawLength <= 0 || compressedLength <= 0
-            || positions[bucket] + 8L + compressedLength > fileSize
-            || !rawLengthWithinFileBudget(rawLength)) {
-          continue; // 含「声明原始长度远超文件」的伪造头：与 ensureLoaded 同口径，避免按它分配
+        RecordHeader header = readRecordHeader(positions[bucket]);
+        if (header != null) {
+          count += BufferedLinearV3Format.declaredEntryCount(header.rawLength());
         }
-        // 槽位粒度记录（一条记录至多 1 个槽位）：按声明的原始长度即可判定条目数，<b>无需解压</b>——
-        // 旧实现为了一个（本就是近似的）计数把整份文件全部解压一遍，属纯浪费的精确化。
-        count += BufferedLinearV3Format.declaredEntryCount(rawLength);
       } catch (IOException | RuntimeException exception) {
         // 结构损坏：只少计这一个桶
       }
@@ -1336,15 +1233,6 @@ final class RegionFile implements AutoCloseable {
     if (compacting) {
       return;
     }
-    evictIfNeededUnchecked(pinned);
-  }
-
-  /**
-   * 驱逐主体（<b>不做</b>「压缩中则避让」的检查）：只由压缩线程在 {@link #compact} 的 finally 里、
-   * 且<b>在解除 {@link #beginCompact()} 标志之前</b>调用——那时压缩已经完成但独占尚未释放，
-   * 收敛本身必须照常执行（压缩把全部桶载入内存后需要按 LRU 上限收回来）。
-   */
-  private void evictIfNeededUnchecked(int pinned) {
     while (loaded.size() > bucketCacheSize) {
       int victim = selectEvictableVictim(pinned);
       if (victim < 0) {

@@ -94,6 +94,45 @@ class DiskCacheOpenRecoveryTest {
 
   // ------------------------------------------------------------------ 1. 打不开 ≠ 损坏
 
+  @Test
+  void lockContentionRecoversWithoutRestartAfterBackoff(@TempDir Path dir) throws Exception {
+    Path file = Files.createDirectories(dir.resolve(WORLD)).resolve("r.0.0.b_linear");
+    byte[] data = payload(128, 7);
+    try (DiskCacheStore cache = store(dir, config(8))) {
+      try (RegionFile owner = RegionFile.open(file, 2)) {
+        assertFalse(owner.lockUnavailable());
+        owner.put(0, new BufferedLinearV3Format.Entry(0L, System.currentTimeMillis(),
+            DiskCacheStore.mixWorldName(WORLD, 1), data));
+        owner.flushDirty();
+        assertNull(cache.get(WORLD, 0, 0, 1));
+        assertEquals(0, cache.openRegionFiles(), "锁冲突时应释放空壳句柄");
+        assertEquals(0, cache.entries());
+      }
+      Map<Object, Object> failures = openFailuresOf(cache);
+      assertEquals(1, failures.size());
+      assertNull(cache.get(WORLD, 0, 0, 1), "退避期间不重复取锁");
+      expireBackoff(failures, failures.keySet().iterator().next());
+      assertArrayEquals(data, cache.get(WORLD, 0, 0, 1));
+      assertEquals(1, cache.entries());
+      assertTrue(failures.isEmpty());
+    }
+  }
+
+  @Test
+  void rebuildingOversizedCorruptFileRestoresActualByteBudget(@TempDir Path dir) throws Exception {
+    Path file = dir.resolve("r.0.0.b_linear");
+    Files.write(file, new byte[1024 * 1024]);
+    try (RegionFile region = RegionFile.open(file, 2)) {
+      assertTrue(region.rebuiltOnOpen());
+      assertEquals(BufferedLinearV3Format.DATA_AREA_OFFSET, region.sizeBytes());
+      assertEquals(region.sizeBytes(), Files.size(file), "重建后不能留下未计费的旧文件尾部");
+    }
+    try (RegionFile reopened = RegionFile.open(file, 2)) {
+      assertFalse(reopened.rebuiltOnOpen());
+      assertEquals(0L, reopened.garbageBytes());
+    }
+  }
+
   /**
    * 区域文件「打不开」（这里用「该路径是个目录」复现：Windows 上 {@code AccessDeniedException}、
    * Linux 上 {@code FileSystemException: Is a directory}）时：<b>绝不删除</b>，只降级与计数。

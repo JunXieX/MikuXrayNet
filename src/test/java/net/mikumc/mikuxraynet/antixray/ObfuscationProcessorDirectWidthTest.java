@@ -2,6 +2,7 @@ package net.mikumc.mikuxraynet.antixray;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 
 import java.util.BitSet;
@@ -116,6 +117,30 @@ class ObfuscationProcessorDirectWidthTest {
       if (i != 100) {
         assertEquals(STONE, rewritten[i], "其余格不得改动：" + i);
       }
+    }
+  }
+
+  @Test
+  void filteringSaturatedWeightsKeepsRepresentableCandidatesAndDoesNotMutateProfile() {
+    BitSet targets = new BitSet();
+    targets.set(ORE);
+    for (boolean budget : new boolean[] {false, true}) {
+      ObfuscationProcessor processor = new ObfuscationProcessor(new ChunkCodec(registry(), MODERN),
+          id -> true, targets, new int[] {DEEPSLATE, STONE},
+          new int[] {Integer.MAX_VALUE, Integer.MAX_VALUE}, false, true,
+          new ObfuscationProcessor.PaletteOptions(true, budget), true);
+
+      // 9 位剔除了占满累计权重的首项，余下石头的累计值差为 0。
+      ObfuscationProcessor.Result narrow = processor.rewrite(section(9), 1, 42L);
+      assertFalse(narrow.failed(), narrow.failure());
+      assertArrayEquals(new int[] {100}, narrow.obfuscatedPositions());
+      assertEquals(STONE, decodeStates(narrow.data())[100]);
+
+      // 同一档案下 16 位应继续使用原始表，不能复用前一段筛出的候选。
+      ObfuscationProcessor.Result wide = processor.rewrite(section(16), 1, 42L);
+      assertFalse(wide.failed(), wide.failure());
+      assertArrayEquals(new int[] {100}, wide.obfuscatedPositions());
+      assertEquals(DEEPSLATE, decodeStates(wide.data())[100]);
     }
   }
 

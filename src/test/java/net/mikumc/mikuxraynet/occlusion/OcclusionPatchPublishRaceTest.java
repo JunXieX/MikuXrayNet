@@ -1,5 +1,6 @@
 package net.mikumc.mikuxraynet.occlusion;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
@@ -7,6 +8,9 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.FutureTask;
+import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.Test;
 
 /**
@@ -162,6 +166,70 @@ class OcclusionPatchPublishRaceTest {
     assertTrue(survivor.isOccludingLocal(1, 1, 4));
     assertTrue(survivor.isOccludingLocal(2, 2, 5));
     assertTrue(survivor.isOccludingLocal(3, 3, 6));
+  }
+
+  @Test
+  void generationAdvancesOnlyAfterTheLastSectionOfTheBatch() throws Exception {
+    var store = new OcclusionStore();
+    var atSecond = new CountDownLatch(1);
+    var resume = new CountDownLatch(1);
+    SectionOcclusion second = new SectionOcclusion() {
+      @Override
+      public boolean isOccludingLocal(int x, int y, int z) {
+        return true;
+      }
+
+      @Override
+      public boolean isSolid() {
+        atSecond.countDown();
+        try {
+          assertTrue(resume.await(5, TimeUnit.SECONDS));
+        } catch (InterruptedException interrupted) {
+          throw new AssertionError(interrupted);
+        }
+        return true;
+      }
+    };
+    store.restoreColumn(0, 0, 0, new SectionOcclusion[] {EmptyOcclusion.INSTANCE, second});
+    var batch = new FutureTask<>(() -> store.setBlocksOccluding(
+        new int[] {1, 2}, new int[] {1, 17}, new int[] {1, 2}, new boolean[] {true, false}, 2));
+    Thread.ofPlatform().daemon().start(batch);
+    try {
+      assertTrue(atSecond.await(5, TimeUnit.SECONDS));
+      assertTrue(store.section(0, 0, 0).isOccludingLocal(1, 1, 1));
+      assertEquals(0L, store.patchGeneration(), "第二段写入未完成，不能提前使运动缓存失效");
+    } finally {
+      resume.countDown();
+    }
+    assertEquals(2, batch.get(5, TimeUnit.SECONDS).intValue());
+    assertEquals(1L, store.patchGeneration());
+    assertFalse(store.section(0, 1, 0).isOccludingLocal(2, 1, 2));
+    assertArrayEquals(new long[] {1, 1}, store.patchStamps(0, 0, 0, 2));
+  }
+
+  @Test
+  void sameSectionClearedAndRefilledReusesBitmapAndReplaysTheLastWrite() {
+    var store = new OcclusionStore();
+    var bitmap = new BitmapOcclusion();
+    bitmap.setOccluding(1, 0, 0, true);
+    store.restoreColumn(0, 0, 0, new SectionOcclusion[] {bitmap, EmptyOcclusion.INSTANCE});
+    int[] xs = {1, 2, 3, 4, 2, 2, 5};
+    int[] ys = {0, 0, 2048, 16, 0, 0, 0};
+    int[] zs = new int[xs.length];
+    boolean[] values = {false, true, true, true, false, true, true};
+    assertEquals(5, store.setBlocksOccluding(xs, ys, zs, values, 6));
+    assertSame(bitmap, store.section(0, 0, 0), "批内短暂清空不应丢弃原位图");
+    assertEquals(1L, store.patchGeneration());
+    assertArrayEquals(new long[] {1, 1}, store.patchStamps(0, 0, 0, 2));
+    assertEquals(0L, store.patchStamps(0, 256, 0, 1)[0], "越界段高不能回绕取戳");
+    store.restoreColumn(0, 0, 0,
+        new SectionOcclusion[] {EmptyOcclusion.INSTANCE, EmptyOcclusion.INSTANCE});
+    assertFalse(store.section(0, 0, 0).isOccludingLocal(1, 0, 0));
+    assertTrue(store.section(0, 0, 0).isOccludingLocal(2, 0, 0));
+    assertFalse(store.section(0, 0, 0).isOccludingLocal(5, 0, 0), "忽略有效长度之外的残留坐标");
+    assertTrue(store.section(0, 1, 0).isOccludingLocal(4, 0, 0));
+    assertEquals(0, store.setBlocksOccluding(xs, new int[] {2048}, zs, values, 1));
+    assertEquals(1L, store.patchGeneration(), "整批越界不推进代次");
   }
 
   @Test

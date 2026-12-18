@@ -240,29 +240,20 @@ public final class AntiXrayRuntime {
       }
     }
 
-    MikuWorkPool pool = new MikuWorkPool(antiXray.threads(), antiXray.queueCapacity());
-    ProtocolLibHook hook = new ProtocolLibHook(plugin);
-    // 先把索引/已显形集合落到运行时字段，再以「可变引用」传给改写链路：热重载关闭 proximity 时
-    // restartProximity 会把这两个字段置空，改写链路随即读到 null（跳过 recordChunkWithRemovals），
-    // 从而真正做到「关闭即零开销」，且与面板读到的字段一致。提前赋值还可避免启动瞬间的读取竞态。
+    // 每个资源创建后立即交给运行时，后续构造或注册抛错时由停机路径回收。
+    this.diskCacheStore = diskCache;
+    this.workPool = new MikuWorkPool(antiXray.threads(), antiXray.queueCapacity());
+    this.protocolLibHook = new ProtocolLibHook(plugin);
+    this.occlusionStores = occlusionStores;
     this.obfuscatedChunkIndex = chunkIndex;
     this.revealedSet = revealed;
-    // 传实时配置源：世界黑名单热重载后必须即时生效（否则纳入黑名单的世界仍会被改写）。
-    if (!hook.register(antiXray, processor, pool, neighborProvider,
+    if (!protocolLibHook.register(antiXray, processor, workPool, neighborProvider,
         () -> this.obfuscatedChunkIndex, () -> this.revealedSet,
         bypassRegistry, diskCache, () -> plugin.mikuConfig().antiXray())) {
-      pool.close();
-      closeDiskCache(diskCache);
-      // 注册失败：清掉刚赋值的索引字段，保持「未接入改写链路」的原语义（诊断据此回落 EMPTY）
-      this.obfuscatedChunkIndex = null;
-      this.revealedSet = null;
+      stopPacketHook();
+      closeRewriteResources();
       return;
     }
-
-    this.workPool = pool;
-    this.protocolLibHook = hook;
-    this.diskCacheStore = diskCache;
-    this.occlusionStores = occlusionStores;
     // 遮挡位图的 sectionY 只有 8 位（Y ∈ [-2048, 2047]）：超高/超低世界不会被建表，
     // 显形侧按「缺数据 = 遮挡」会让该区域矿物永不显形。启动期一次性告知，绝不静默。
     warnUnsupportedWorldHeight();
@@ -433,7 +424,11 @@ public final class AntiXrayRuntime {
     OcclusionPatchListener listener = occlusionPatchListener;
     occlusionPatchListener = null;
     if (listener != null) {
-      listener.stop();
+      try {
+        listener.stop();
+      } catch (Throwable failure) {
+        logger.log(Level.WARNING, "注销遮挡补丁监听失败，继续清理其他资源", failure);
+      }
     }
   }
 
@@ -534,10 +529,6 @@ public final class AntiXrayRuntime {
   private void closeDiskCache() {
     DiskCacheStore store = diskCacheStore;
     diskCacheStore = null;
-    closeDiskCache(store);
-  }
-
-  private void closeDiskCache(DiskCacheStore store) {
     if (store == null) {
       return;
     }
@@ -605,44 +596,60 @@ public final class AntiXrayRuntime {
         + "：旧磁盘缓存已清空（避免跨版本缓存内容不一致）");
   }
 
-  /**
-   * 停机：按固定顺序释放反矿透侧全部资源（顺序由主类 onDisable 的既有纪律决定，不得调整）：
-   * 注销封包拦截 → 注销空气纠正 → 停邻近显形 → 关磁盘缓存 → 关工作池 → 停直通名单。
-   */
-  void stopForDisable() {
-    if (protocolLibHook != null) {
-      // 先停区块改写：之后不会再有坐标被写进显形索引
-      protocolLibHook.unregister();
-      protocolLibHook = null;
+  private void stopPacketHook() {
+    ProtocolLibHook hook = protocolLibHook;
+    protocolLibHook = null;
+    if (hook != null) {
+      try {
+        hook.unregister();
+      } catch (Throwable failure) {
+        logger.log(Level.WARNING, "注销区块改写监听失败，继续清理其他资源", failure);
+      }
     }
-    // 空气纠正器独立于显形：先精确注销它的入站监听，之后就再也不会有新任务被投递给已停用的实例。
-    stopDigAirCorrector();
-    // 最后停邻近显形：撤销巡检任务、注销变更注销监听并清空索引，不留副作用
-    stopProximity();
-    // 方块补丁监听同样先注销：之后不再有位图写入（此时遮挡位图仍会被下面的 clear 清空）
-    stopOcclusionPatch();
-    // 磁盘缓存最后关闭：先落盘再关句柄（此时已不会再有新的写入与代次变更）
+  }
+
+  private void closeRewriteResources() {
+    obfuscatedChunkIndex = null;
+    revealedSet = null;
+    MikuWorkPool pool = workPool;
+    workPool = null;
+    if (pool != null) {
+      try {
+        pool.close();
+      } catch (Throwable failure) {
+        logger.log(Level.WARNING, "关闭改写工作池失败，继续清理缓存", failure);
+      }
+    }
     closeDiskCache();
-    if (workPool != null) {
-      workPool.close();
-      workPool = null;
+    OcclusionStores stores = occlusionStores;
+    occlusionStores = null;
+    if (stores != null) {
+      try {
+        stores.clear();
+      } catch (Throwable failure) {
+        logger.log(Level.WARNING, "清理遮挡数据失败", failure);
+      }
     }
+  }
+
+  void stopForDisable() {
+    antiXrayActive = false;
+    stopPacketHook();
+    stopDigAirCorrector();
+    stopProximity();
+    stopOcclusionPatch();
+    closeRewriteResources();
     ChunkScratch.clearThreadLocals();
     try {
       ProximityRevealer.clearThreadLocals();
     } catch (Throwable throwable) {
       logger.log(Level.WARNING, "清理邻近显形线程本地缓存失败（忽略）", throwable);
     }
-    if (bypassRegistry != null) {
-      bypassRegistry.stop();
-      bypassRegistry = null;
+    BypassRegistry registry = bypassRegistry;
+    bypassRegistry = null;
+    if (registry != null) {
+      registry.stop();
     }
-    // 遮挡数据仓库最后清空并置空（此时改写链路已注销、异步引擎已先停，不会再有读写）
-    if (occlusionStores != null) {
-      occlusionStores.clear();
-      occlusionStores = null;
-    }
-    antiXrayActive = false;
   }
 
   /**

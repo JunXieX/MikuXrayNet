@@ -3,6 +3,7 @@ package net.mikumc.mikuxraynet.antixray;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -11,6 +12,7 @@ import io.netty.buffer.Unpooled;
 import java.util.Arrays;
 import java.util.BitSet;
 import java.util.Random;
+import java.util.concurrent.atomic.AtomicInteger;
 import net.mikumc.mikuxraynet.codec.ByteBufUtil;
 import net.mikumc.mikuxraynet.codec.Chunk;
 import net.mikumc.mikuxraynet.codec.ChunkCodec;
@@ -18,6 +20,7 @@ import net.mikumc.mikuxraynet.codec.ChunkVersionFlags;
 import net.mikumc.mikuxraynet.codec.RegistryAccessor;
 import net.mikumc.mikuxraynet.codec.TestChunkBuilder;
 import net.mikumc.mikuxraynet.config.AntiXrayConfig;
+import net.mikumc.mikuxraynet.occlusion.OcclusionStores;
 import org.junit.jupiter.api.Test;
 
 /**
@@ -175,6 +178,52 @@ class ObfuscationProcessorTest {
     int[] airUpper = filled(AIR);
     ObfuscationProcessor.Result exposed = processor().rewrite(chunk(lower, airUpper), 2, 7L);
     assertFalse(exposed.changed(), "上方 section 全空气时该方块暴露，不得伪装");
+  }
+
+  @Test
+  void denseSectionReadsOriginalNeighborsWithoutScanningAdjacentSparseSections() {
+    int glass = 3;
+    int marker = 4;
+    int[] lower = filled(STONE);
+    int[] dense = filled(STONE);
+    int[] upper = filled(STONE);
+    int top = index(8, 15, 8);
+    int bottom = index(8, 0, 8);
+    lower[top] = DIAMOND_ORE;
+    Arrays.fill(dense, 0, 256, DIAMOND_ORE);
+    dense[top] = DIAMOND_ORE;
+    upper[bottom] = DIAMOND_ORE;
+    // 远离待查面的两个标记只会在整段建位图时被访问。
+    lower[index(2, 5, 2)] = marker;
+    upper[index(2, 6, 2)] = marker;
+    AtomicInteger markerReads = new AtomicInteger();
+    BitSet targets = new BitSet();
+    targets.set(DIAMOND_ORE);
+    ObfuscationProcessor processor = new ObfuscationProcessor(new ChunkCodec(registry(), MODERN),
+        id -> {
+          if (id == marker) {
+            markerReads.incrementAndGet();
+          }
+          return id != AIR && id != glass;
+        }, targets, new int[] {glass}, new int[] {1}, false);
+
+    ObfuscationProcessor.Result result = processor.rewrite(chunk(lower, dense, upper), 3, 42L,
+        uniformEdges(48, true));
+    assertFalse(result.failed(), result.failure());
+    assertEquals(0, markerReads.get(), "密集段不应触发邻段的整段遮挡扫描");
+    int[] expected = new int[259];
+    expected[0] = top;
+    for (int i = 0; i < 256; i++) {
+      expected[i + 1] = 4096 + i;
+    }
+    expected[257] = 4096 + top;
+    expected[258] = 8192 + bottom;
+    assertArrayEquals(expected, result.obfuscatedPositions(), "跨段、同层相邻格都按伪装前几何判定");
+    lower[top] = glass;
+    Arrays.fill(dense, 0, 256, glass);
+    dense[top] = glass;
+    upper[bottom] = glass;
+    assertArrayEquals(chunk(lower, dense, upper), result.data(), "26.2 计数、位打包和群系字段必须逐字节一致");
   }
 
   @Test
@@ -350,6 +399,114 @@ class ObfuscationProcessorTest {
 
     assertFalse(result.changed(), "调色板里没有目标方块的 section 整段跳过，区块不应有改动");
     assertSame(source, result.data(), "无改动时直接复用原字节数组");
+  }
+
+  @Test
+  void heightClippingKeepsFullEntityGeometryAndOutOfRangePaletteReferences() {
+    int marker = 4;
+    int[] lower = filled(DIAMOND_ORE);
+    lower[index(2, 4, 2)] = marker;
+    int[] indices = new int[4096];
+    int first = index(8, 0, 8);
+    int last = index(8, 1, 8);
+    int outside = index(8, 2, 8);
+    indices[first] = indices[last] = indices[outside] = 1;
+    byte[] source = new TestChunkBuilder(MODERN)
+        .directSection(BITS, 4096, 0, lower, 0, new int[] {7})
+        .indirectSection(4, 4096, 0, new int[] {STONE, DIAMOND_ORE}, indices, 0, new int[] {7})
+        .build();
+    BitSet targets = new BitSet();
+    targets.set(DIAMOND_ORE);
+    ObfuscationProcessor.WorldProfile profile = new ObfuscationProcessor.WorldProfile(targets,
+        new int[] {STONE}, new int[] {1}, new int[0], new int[0], new int[0][], new int[0][],
+        -48, -47, false);
+    AtomicInteger markerReads = new AtomicInteger();
+    OcclusionStores stores = new OcclusionStores();
+    ObfuscationProcessor processor = new ObfuscationProcessor(new ChunkCodec(registry(), MODERN),
+        id -> {
+          if (id == marker) {
+            markerReads.incrementAndGet();
+          }
+          return id != AIR;
+        }, false, true, new ObfuscationProcessor.PaletteOptions(true, true), null, profile,
+        new ObfuscationProcessor.WorldProfile[] {profile, profile, profile},
+        new ObfuscationProcessor.WorldProfile[0][3], null, stores, id -> id != DIAMOND_ORE);
+
+    ObfuscationProcessor.Result result = processor.rewrite(source, 2, 42L, null, "world",
+        AntiXrayConfig.Dimension.NORMAL, -64, 2, 3, null);
+    assertFalse(result.failed(), result.failure());
+    assertEquals(0, markerReads.get(), "高度范围外的整段不建伪装位图");
+    assertArrayEquals(new int[] {4096 + first, 4096 + last}, result.obfuscatedPositions());
+    assertArrayEquals(new int[] {-1, 4}, result.sectionBits());
+    try (Chunk decoded = new ChunkCodec(registry(), MODERN).decode(result.data(), 2)) {
+      assertArrayEquals(lower, decoded.getSection(0).readAllBlockStates());
+      assertEquals(STONE, decoded.getSection(1).getBlockState(first));
+      assertEquals(STONE, decoded.getSection(1).getBlockState(last));
+      assertEquals(DIAMOND_ORE, decoded.getSection(1).getBlockState(outside));
+    }
+    assertTrue(stores.of("world").section(2, -4, 3).isOccludingLocal(2, 4, 2));
+    assertFalse(stores.of("world").section(2, -3, 3).isOccludingLocal(8, 0, 8),
+        "实体遮挡保留改写前的矿物几何，不能改用伪装口径");
+  }
+
+  @Test
+  void interruptedEntityCaptureRecollectsTheEntireUnfinishedSection() {
+    int marker = 4;
+    int[] lower = filled(STONE);
+    lower[60] = DIAMOND_ORE;
+    int[] upper = filled(STONE);
+    upper[10] = DIAMOND_ORE;
+    upper[100] = marker;
+    upper[250] = DIAMOND_ORE;
+    BitSet targets = new BitSet();
+    targets.set(DIAMOND_ORE);
+    ObfuscationProcessor.WorldProfile profile = new ObfuscationProcessor.WorldProfile(targets,
+        new int[] {STONE}, new int[] {1}, new int[0], new int[0], new int[0][], new int[0][],
+        Integer.MIN_VALUE, Integer.MAX_VALUE, true);
+    OcclusionStores stores = new OcclusionStores();
+    ObfuscationProcessor processor = new ObfuscationProcessor(new ChunkCodec(registry(), MODERN),
+        id -> true, false, true, new ObfuscationProcessor.PaletteOptions(false, false), null, profile,
+        new ObfuscationProcessor.WorldProfile[] {profile, profile, profile},
+        new ObfuscationProcessor.WorldProfile[0][3], null, stores, id -> {
+          if (id == marker) {
+            throw new IllegalStateException("模拟第二段收集途中断开");
+          }
+          return true;
+        });
+
+    ObfuscationProcessor.Result result = processor.rewrite(chunk(lower, upper), 2, 42L, null,
+        "world", AntiXrayConfig.Dimension.NORMAL, 0, 2, 3, null);
+    assertFalse(result.failed(), result.failure());
+    assertArrayEquals(new int[] {60, 4096 + 10, 4096 + 250}, result.obfuscatedPositions());
+    assertEquals(0, stores.residentSections(), "建表中断时不得发布半列");
+    assertNull(result.occlusion());
+    lower[60] = upper[10] = upper[250] = STONE;
+    assertArrayEquals(chunk(lower, upper), result.data());
+  }
+
+  @Test
+  void sameWidthAppendRetainsNewEntryAndCompactsOnlyUnusedOriginalEntries() {
+    int[] indices = new int[4096];
+    indices[60] = indices[358] = 1;
+    indices[125] = 2;
+    byte[] source = new TestChunkBuilder(MODERN)
+        .indirectSection(4, 4096, 0, new int[] {STONE, DIAMOND_ORE, 4, 5}, indices, 0, new int[] {7})
+        .build();
+    BitSet targets = new BitSet();
+    targets.set(DIAMOND_ORE);
+    ObfuscationProcessor processor = new ObfuscationProcessor(new ChunkCodec(registry(), MODERN),
+        id -> true, targets, new int[] {3}, new int[] {1}, false, true,
+        new ObfuscationProcessor.PaletteOptions(true, true), true);
+
+    ObfuscationProcessor.Result result = processor.rewrite(source, 1, 42L);
+    assertFalse(result.failed(), result.failure());
+    assertArrayEquals(new int[] {60, 358}, result.obfuscatedPositions());
+    indices[60] = indices[358] = 2;
+    indices[125] = 1;
+    byte[] expected = new TestChunkBuilder(MODERN)
+        .indirectSection(4, 4096, 0, new int[] {STONE, 4, 3}, indices, 0, new int[] {7})
+        .build();
+    assertArrayEquals(expected, result.data());
   }
 
   private static int[] filled(int state) {

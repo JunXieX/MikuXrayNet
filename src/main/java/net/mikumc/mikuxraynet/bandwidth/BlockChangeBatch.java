@@ -100,6 +100,11 @@ public final class BlockChangeBatch<V> {
     int size = pending.size();
     List<List<Update<V>>> clusters = new ArrayList<>();
     if (size == 0) {
+      return clusters;
+    }
+    if (size == 1) {
+      // 单格无需建立网格桶、并查集和按根分组表。仍交出独立、可修改的簇。
+      clusters.add(new ArrayList<>(pending));
       pending.clear();
       return clusters;
     }

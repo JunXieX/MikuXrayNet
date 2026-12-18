@@ -52,32 +52,8 @@ public final class LatencyMonitor implements Listener {
   private final ConcurrentHashMap<UUID, PingState> watches = new ConcurrentHashMap<>();
   private final ConcurrentHashMap<UUID, Integer> originalViewDistance = new ConcurrentHashMap<>();
 
-  /** 每个在线玩家的周期巡检注册（owner 身份 + 句柄，见 {@link CheckTask}）。 */
-  private final ConcurrentHashMap<UUID, CheckTask> checkTasks = new ConcurrentHashMap<>();
-
-  /**
-   * 一次周期巡检注册：登记时的 owner + 句柄 + 退役标志。
-   *
-   * <p>退役回调跑在关键代码里、只能做内存记账，且必须能回答「摘的是不是我自己那条」——所以回调持有本
-   * 对象、用 {@code checkTasks.remove(playerId, entry)} 按<b>注册身份</b>摘除；{@code owner} 用来识别
-   * 「实体换了调度器」的旧注册（它已不可能再回调本玩家，应判为不存活并重排）。
-   */
-  static final class CheckTask {
-    private final EntityScheduler owner;
-    private volatile ScheduledTask handle;
-    private volatile boolean retired;
-
-    CheckTask(EntityScheduler owner) {
-      this.owner = owner;
-    }
-
-    /** 未退役、句柄在、未被取消，且 owner 未被换掉（{@code null} = 不比较）。 */
-    boolean isLive(EntityScheduler current) {
-      ScheduledTask task = handle;
-      return !retired && task != null && !task.isCancelled()
-          && (current == null || owner == current);
-    }
-  }
+  /** 每个在线玩家最多一条周期任务，按注册身份退役。 */
+  private final ConcurrentHashMap<UUID, PlayerTaskSlot> checkTasks = new ConcurrentHashMap<>();
 
   /** 「停用时跨区域（Folia）无法同步还原视距」的中文 WARN 一次性闸门。 */
   private final AtomicBoolean crossRegionRestoreNoticed = new AtomicBoolean();
@@ -151,7 +127,7 @@ public final class LatencyMonitor implements Listener {
    * 为单个玩家登记（或复用）周期巡检任务；返回此刻是否有一条存活注册。
    *
    * <p>幂等：复活与切维可能在同一 tick 连发两个事件，两次调用都收敛到<b>恰好一条</b>存活任务。需要重排时
-   * 先登记、再入账、最后取消旧句柄——任何时刻最多一条存活任务，且没有「旧的已取消、新的还没登记」的空窗。
+   * 先占位并作废旧句柄，调度期间的重入事件和退出都只能影响各自的注册。
    * {@code runAtFixedRate} 对已移除实体返回 {@code null}（两个回调都不会被调用），此时不重试：调用点都是
    * 「实体必然有效」的阶段，null 只意味着玩家正在并发退出。
    */
@@ -166,35 +142,20 @@ public final class LatencyMonitor implements Listener {
       // 实体已退役 / 包装正在替换：本次不登记，交给下一个正常阶段补上
       return false;
     }
-    CheckTask existing = checkTasks.get(playerId);
+    PlayerTaskSlot existing = checkTasks.get(playerId);
     if (existing != null && existing.isLive(owner)) {
       return true;
     }
-    CheckTask entry = new CheckTask(owner);
-    ScheduledTask task = Schedulers.repeatOnEntity(plugin, player, periodTicks, periodTicks,
-        () -> tick(player), () -> retireCheck(playerId, entry));
-    if (task == null) {
+    PlayerTaskSlot entry = new PlayerTaskSlot(owner, this::cancelQuietly);
+    if (!PlayerTaskSlot.reserve(checkTasks, playerId, existing, entry)) {
       return false;
     }
-    entry.handle = task;
-    CheckTask previous = checkTasks.put(playerId, entry);
-    if (previous != null) {
-      // 旧注册已被替换：它的退役回调按身份摘不到新条目（见 retireCheck），句柄必须由这里取消
-      cancelQuietly(previous.handle);
-    }
-    // 入账后再读一次 volatile（理由同 EntityCuller.scheduleRecheck）：
-    // ① retired 可能先于入账到达（退役回调里的 remove 找不到条目），这条注册已是死句柄，不能留表；
-    // ② stop() 的取消循环可能在本次入账之前就跑完了，它看不到这一条，必须自行取消。
-    if (stopping || entry.retired) {
-      checkTasks.remove(playerId, entry);
-      cancelQuietly(task);
-      return false;
-    }
-    return true;
+    return entry.start(plugin, periodTicks, () -> tick(player),
+        () -> retireCheck(playerId, entry), () -> !stopping);
   }
 
   /** 退役回调：只做内存记账（Javadoc：retired 在关键代码里执行）；按注册身份摘除，迟到者摘不到新注册。 */
-  private void retireCheck(UUID playerId, CheckTask entry) {
+  private void retireCheck(UUID playerId, PlayerTaskSlot entry) {
     entry.retired = true;
     checkTasks.remove(playerId, entry);
   }
@@ -229,9 +190,9 @@ public final class LatencyMonitor implements Listener {
   private final AtomicBoolean cancelFailureNoticed = new AtomicBoolean();
 
   private void cancelCheckTask(UUID playerId) {
-    CheckTask task = checkTasks.remove(playerId);
+    PlayerTaskSlot task = checkTasks.remove(playerId);
     if (task != null) {
-      cancelQuietly(task.handle);
+      task.cancel();
     }
   }
 
@@ -264,11 +225,7 @@ public final class LatencyMonitor implements Listener {
    */
   private void cancelCheckTasks() {
     for (UUID playerId : new ArrayList<>(checkTasks.keySet())) {
-      CheckTask task = checkTasks.remove(playerId);
-      if (task != null) {
-        // 单条取消失败不能中断整轮（否则剩余玩家任务漏取消，钉住已停用的旧实例）
-        cancelQuietly(task.handle);
-      }
+      cancelCheckTask(playerId);
     }
   }
 

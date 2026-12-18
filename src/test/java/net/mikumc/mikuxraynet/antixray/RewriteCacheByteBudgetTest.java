@@ -231,4 +231,44 @@ class RewriteCacheByteBudgetTest {
     negative.put("world", 0, 0, 1, "a".repeat(1024));
     assertEquals(0L, negative.bytes(), "weigher 返回负数必须按 0 处理（不得把字节账算成负值）");
   }
+
+  @Test
+  @org.junit.jupiter.api.Timeout(15)
+  void concurrentInvalidationAndReplacementChargeOnlySurvivingEntries() throws Exception {
+    var cache = cache(256, 1024 * 1024, SECOND_NANOS);
+    var start = new java.util.concurrent.CountDownLatch(1);
+    try (var pool = java.util.concurrent.Executors.newFixedThreadPool(4)) {
+      var jobs = new java.util.ArrayList<java.util.concurrent.Future<?>>();
+      for (int worker = 0; worker < 4; worker++) {
+        int lane = worker;
+        jobs.add(pool.submit(() -> {
+          start.await();
+          for (int i = 0; i < 1024; i++) {
+            if (lane == 0) {
+              cache.invalidateWorld("temporary");
+            } else {
+              String world = (i & 1) == 0 ? "temporary" : "world";
+              cache.put(world, (i >> 1) & 63, 0, 1, "x".repeat(lane + (i >> 7)));
+            }
+          }
+          return null;
+        }));
+      }
+      start.countDown();
+      for (var job : jobs) {
+        job.get();
+      }
+    }
+    long expected = 0;
+    for (String world : new String[] {"temporary", "world"}) {
+      for (int i = 0; i < 64; i++) {
+        String value = cache.get(world, i, 0, 1);
+        if (value != null) {
+          expected += value.length();
+        }
+      }
+    }
+    assertTrue(expected >= 64);
+    assertEquals(expected, cache.bytes());
+  }
 }

@@ -122,4 +122,31 @@ class ChunkBatchGateTest {
       pool.awaitTermination(5, TimeUnit.SECONDS);
     }
   }
+
+  @Test
+  void timeoutBeforeFinishIsRememberedAndReleaseIsDetached() {
+    ChunkBatchGate gate = new ChunkBatchGate();
+    AtomicInteger calls = new AtomicInteger();
+    gate.chunkStarted();
+    gate.forceRelease();
+    gate.finish(() -> {
+      org.junit.jupiter.api.Assertions.assertFalse(Thread.holdsLock(gate));
+      calls.incrementAndGet();
+      gate.forceRelease();
+    });
+    gate.finish(calls::incrementAndGet);
+    gate.chunkDone();
+    assertEquals(1, calls.get());
+  }
+
+  @Test
+  void repeatedFinishCannotReplacePendingCallback() {
+    ChunkBatchGate gate = new ChunkBatchGate();
+    AtomicInteger released = new AtomicInteger();
+    gate.chunkStarted();
+    gate.finish(released::incrementAndGet);
+    gate.finish(() -> released.addAndGet(100));
+    gate.chunkDone();
+    assertEquals(1, released.get());
+  }
 }

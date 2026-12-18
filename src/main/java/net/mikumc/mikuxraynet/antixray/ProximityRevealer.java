@@ -411,6 +411,8 @@ public final class ProximityRevealer implements Listener {
   private final TickQuota viewChangeQuota = new TickQuota();
   /** 区块下发即显形的每玩家每 tick 发包限额（与事件显形分开，避免区块集中下发吃光即时显形额度）。 */
   private final TickQuota chunkDeliveryQuota = new TickQuota();
+  private final List<TickQuota> quotas = List.of(instantQuota, lookQuota, digQuota,
+      miningFrontQuota, viewChangeQuota, chunkDeliveryQuota);
   /** 视野变化触发状态（按玩家；只在其所属线程读写，退出/停用时整体清理）。 */
   private final ConcurrentHashMap<UUID, ViewMark> viewMarks = new ConcurrentHashMap<>();
   /**
@@ -645,6 +647,7 @@ public final class ProximityRevealer implements Listener {
       cancelQuietly(lookTask);
       lookTask = null;
     }
+    quotas.forEach(TickQuota::clearAll);
     digMarks.clear();
     nearRetryMarks.clear();
     // 自变更安静窗口同样要清：stop() 之后没有巡检会再读它，留着只会让下一轮启用把陈旧的 section 当噪声
@@ -749,38 +752,35 @@ public final class ProximityRevealer implements Listener {
 
   private void rescheduleEntityTasks(Player player) {
     UUID id = player.getUniqueId();
-    pendingBreaks.remove(id);
     periodicWindows.remove(id);
-    digMarks.remove(id);
-    nearRetryMarks.remove(id);
-    viewMarks.remove(id);
-    ownChanges.remove(id);
+    clearViewState(id);
     if (PlatformSupport.isFolia()) {
       scheduleEntityTask(player, Math.max(1, proximity.intervalTicks()));
     }
   }
+
+  private void clearViewState(UUID id) {
+    pendingBreaks.remove(id);
+    pendingChunkReveals.remove(id);
+    digMarks.remove(id);
+    nearRetryMarks.remove(id);
+    viewMarks.remove(id);
+    ownChanges.remove(id);
+  }
+
   /** 玩家登出：取消其巡检任务句柄，并清理其已显形标记，避免为离线玩家保留坐标。 */
   @EventHandler(ignoreCancelled = true)
   public void onQuit(PlayerQuitEvent event) {
-    EntityScan scan = entityScans.remove(event.getPlayer().getUniqueId());
+    UUID id = event.getPlayer().getUniqueId();
+    EntityScan scan = entityScans.remove(id);
     if (scan != null) {
       cancelQuietly(scan.task);
     }
-    book.clearPlayer(event.getPlayer().getUniqueId());
-    instantQuota.clear(event.getPlayer().getUniqueId());
-    digQuota.clear(event.getPlayer().getUniqueId());
-    miningFrontQuota.clear(event.getPlayer().getUniqueId());
-    pendingBreaks.remove(event.getPlayer().getUniqueId());
-    periodicWindows.remove(event.getPlayer().getUniqueId());
-    chunkDeliveryQuota.clear(event.getPlayer().getUniqueId());
-    digMarks.remove(event.getPlayer().getUniqueId());
-    nearRetryMarks.remove(event.getPlayer().getUniqueId());
-    ownChanges.remove(event.getPlayer().getUniqueId());
-    viewChangeQuota.clear(event.getPlayer().getUniqueId());
-    viewMarks.remove(event.getPlayer().getUniqueId());
-    pendingChunkReveals.remove(event.getPlayer().getUniqueId());
-    // 离线玩家的回显记号一并释放（否则会滞留到窗口过期，白白占内存）
-    revealEcho.remove(event.getPlayer().getUniqueId());
+    periodicWindows.remove(id);
+    clearViewState(id);
+    quotas.forEach(quota -> quota.clear(id));
+    revealEcho.remove(id);
+    book.clearPlayer(id);
   }
 
   /**
@@ -2490,8 +2490,7 @@ public final class ProximityRevealer implements Listener {
    * 区块下发即显形：每个区块最多评估的伪装坐标数（硬上限）。
    *
    * <p>该路径在玩家区域线程上执行（要读真实方块状态、要发包），一个区块的伪装坐标通常只有个位数到
-   * 几十个；矿洞密集区块可能上百，逐一做「暴露面 + 射线」会明显加重区域线程。取 96 作上限，超出部分
-   * 交给下一轮周期巡检（仍会被还原，只是最坏晚一个巡检周期），不会漏。
+   * 几十个。每列本轮最多评估 96 个坐标，未扫完的列移到队尾，下个 tick 从断点续扫。
    */
   private static final int MAX_CHUNK_DELIVERY_EVALUATIONS = 96;
   /**
@@ -2510,32 +2509,8 @@ public final class ProximityRevealer implements Listener {
    * 反而放大「挖开看到假方块」的窗口。两条路径各 16 个/ tick，互不挤占。
    */
   private static final int MAX_CHUNK_DELIVERY_SENDS_PER_TICK = 16;
-  /** 待处理区块键的合并上限（防止极端情况下无界堆积；超出部分由周期巡检兜底）。 */
-  private static final int MAX_PENDING_CHUNK_REVEALS = 256;
 
-  /**
-   * 「区块下发即显形」的待处理队列（按玩家合并，每 tick 只处理一次）。
-   *
-   * <p><b>为什么合并</b>：见 {@link #MAX_CHUNK_DELIVERY_EVALUATIONS_PER_TICK}；此外合并后每 tick 只调度
-   * 一个区域任务，避免传送时上百个任务排队。
-   */
-  static final class PendingChunkReveals {
-
-    private String worldName;
-    private final java.util.LinkedHashSet<Long> chunkKeys = new java.util.LinkedHashSet<>();
-    private boolean scheduled;
-    private boolean draining;
-
-    /**
-     * 每区块「本趟已评估到第几个 local」游标：大区块（伪装坐标 > 每区块上限）必须跨 tick 续扫，
-     * 否则每趟都从 local[0] 重来、已显形项仍占额度 → consumed 恒 0 → 区块永久卡在队头、M2 整局停摆。
-     * 用 {@link ConcurrentHashMap}：主写在玩家线程的 drain 内（draining 标志保证同一玩家不会并发 drain），
-     * 但「切世界 / 区块重下发」的清理由包放行动作在工作线程执行，普通 HashMap 会构成数据竞争。
-     */
-    private final ConcurrentHashMap<Long, Integer> localCursors = new ConcurrentHashMap<>();
-  }
-
-  private final ConcurrentHashMap<UUID, PendingChunkReveals> pendingChunkReveals =
+  private final ConcurrentHashMap<UUID, ProximityChunkQueue> pendingChunkReveals =
       new ConcurrentHashMap<>();
 
   /**
@@ -2562,172 +2537,89 @@ public final class ProximityRevealer implements Listener {
     if (chunkIndex == null || revealedSet == null || !shouldRevealInWorld(worldName)) {
       return;
     }
-    UUID playerId = player.getUniqueId();
-    PendingChunkReveals pending = pendingChunkReveals.computeIfAbsent(playerId,
-        ignored -> new PendingChunkReveals());
-    boolean schedule = false;
-    synchronized (pending) {
-      if (!worldName.equals(pending.worldName)) {
-        // 切世界：旧世界的区块键与游标一并作废（同一玩家不可能同时收两个世界的区块）
-        pending.chunkKeys.clear();
-        pending.localCursors.clear();
-        pending.worldName = worldName;
-      }
-      if (pending.chunkKeys.size() < MAX_PENDING_CHUNK_REVEALS) {
-        long packedKey = packChunkKey(chunkX, chunkZ);
-        pending.chunkKeys.add(packedKey);
-        // 区块重下发意味着客户端按新区块数据重新渲染为伪装（放行动作同时作废了已显形标记），
-        // 必须整块重扫：清掉旧游标，否则会从断点续扫、前 N 个坐标不再由 M2 补显形。
-        pending.localCursors.remove(packedKey);
-      }
-      if (!pending.scheduled && !pending.draining) {
-        pending.scheduled = true;
-        schedule = true;
-      }
-    }
-    if (schedule) {
-      if (!Schedulers.onEntity(plugin, player, () -> drainChunkReveals(player))) {
-        // 调度没跑（实体恰在此时退役 / 停用竞态）：复位闸门，下一次区块下发重新排队。
-        // 不复位就会让 scheduled 永远停在 true，该玩家的「区块下发即显形」整局失效。
-        synchronized (pending) {
-          pending.scheduled = false;
-        }
-      }
+    UUID id = player.getUniqueId();
+    ProximityChunkQueue pending = pendingChunkReveals.compute(id, (ignored, current) ->
+        current != null && current.worldName().equals(worldName)
+            ? current : new ProximityChunkQueue(worldName));
+    if (pending.offer(chunkX, chunkZ)) {
+      scheduleChunkReveals(player, id, pending);
     }
   }
 
-  /** 区块键打包（区块坐标 → long；仅用于合并队列去重）。 */
-  private static long packChunkKey(int chunkX, int chunkZ) {
-    return ((long) chunkX << 32) | (chunkZ & 0xFFFFFFFFL);
+  private void scheduleChunkReveals(Player player, UUID id, ProximityChunkQueue pending) {
+    if (pendingChunkReveals.get(id) != pending) {
+      return;
+    }
+    if (stopping || !player.isOnline()) {
+      pendingChunkReveals.remove(id, pending);
+    } else if (!Schedulers.onEntity(plugin, player, () -> drainChunkReveals(player, id, pending))) {
+      pending.schedulingRejected();
+    }
   }
 
-  /**
-   * 玩家所属线程：排空「区块下发即显形」队列（见 {@link #onChunkDelivered}）。
-   *
-   * <p>每 tick 合并处理一次，并共享同一份评估预算（{@link #MAX_CHUNK_DELIVERY_EVALUATIONS_PER_TICK}）；
-   * 队列里还有剩余时顺延到下一 tick，避免传送时的集中开销。
-   */
-  private void drainChunkReveals(Player player) {
+  /** 只有当前世界、当前会话的回调可以消费这条队列。 */
+  private void drainChunkReveals(Player player, UUID id, ProximityChunkQueue pending) {
+    if (pendingChunkReveals.get(id) != pending) {
+      return;
+    }
     try {
-      PendingChunkReveals pending = pendingChunkReveals.get(player.getUniqueId());
-      if (pending == null) {
+      if (!gateOpen(player)) {
+        pendingChunkReveals.remove(id, pending);
         return;
       }
-      if (stopping || !player.isOnline()) {
-        // 离线/停用：直接摘掉条目。若只 return，scheduled 会永远为 true（离线后没有下一次 drain），
-        // 重登时 computeIfAbsent 取到的仍是这条卡死条目 → M2 对该玩家整局失效，且条目泄漏。
-        pendingChunkReveals.remove(player.getUniqueId(), pending);
+      World world = player.getWorld();
+      String worldName = pending.worldName();
+      if (!worldName.equals(world.getName()) || !shouldRevealInWorld(worldName)) {
+        pendingChunkReveals.remove(id, pending);
         return;
       }
-      java.util.List<Long> batch;
-      String worldName;
-      synchronized (pending) {
-        pending.scheduled = false;
-        if (pending.chunkKeys.isEmpty()) {
-          return;
-        }
-        pending.draining = true;
-        batch = new java.util.ArrayList<>(pending.chunkKeys);
-        pending.chunkKeys.clear();
-        worldName = pending.worldName;
-      }
-      java.util.List<Long> retry = java.util.List.of();
-      try {
-        retry = revealChunks(player, worldName, batch, pending);
-      } finally {
-        boolean reschedule = false;
-        synchronized (pending) {
-          pending.draining = false;
-          // 未判完的区块（含「大区块本趟只扫到游标」的）原序回填：下一 tick 接着判，绝不丢弃
-          if (!retry.isEmpty()) {
-            pending.chunkKeys.addAll(retry);
-          }
-          if (!pending.chunkKeys.isEmpty() && !pending.scheduled) {
-            pending.scheduled = true;
-            reschedule = true;
-          }
-        }
-        if (reschedule
-            && !Schedulers.onEntity(plugin, player, () -> drainChunkReveals(player))) {
-          // 续期调度没跑（实体退役 / 停用竞态）：复位闸门，否则该玩家后续区块下发都不会再排队
-          synchronized (pending) {
-            pending.scheduled = false;
-          }
-        }
+      revealChunks(player, id, world, pending);
+      if (pending.finishPass()) {
+        scheduleChunkReveals(player, id, pending);
       }
     } catch (Throwable throwable) {
+      // 异常时停止续扫，后续区块交付可重建队列，周期巡检仍会兜底。
+      pendingChunkReveals.remove(id, pending);
       logThrottled(throwable);
     }
   }
 
-  /**
-   * 玩家所属线程：把一批刚下发的区块里「当前可见」的伪装坐标显形。
-   *
-   * <p>判定口径与周期巡检一致：仍在伪装清单、该玩家尚未显形、视锥内、位图射线通畅（{@code sendOne} 判定）。
-   * 硬上限：每区块 {@link #MAX_CHUNK_DELIVERY_EVALUATIONS}、整批
-   * {@link #MAX_CHUNK_DELIVERY_EVALUATIONS_PER_TICK}、发包受 {@code instant-reveal.max-per-tick} 限额。
-   */
-  private java.util.List<Long> revealChunks(Player player, String worldName,
-      java.util.List<Long> chunkKeys, PendingChunkReveals pending) {
+  /** 玩家线程按列轮转，每列和每轮的评估数分别封顶。 */
+  private void revealChunks(Player player, UUID id, World world, ProximityChunkQueue pending) {
+    long tick = Bukkit.getCurrentTick();
+    int granted = chunkDeliveryQuota.claim(id, tick, MAX_CHUNK_DELIVERY_SENDS_PER_TICK,
+        MAX_CHUNK_DELIVERY_SENDS_PER_TICK);
+    if (granted <= 0) {
+      return;
+    }
+    Budget budget = new Budget(granted);
+    PassTally tally = new PassTally();
     try {
-      if (stopping || !player.isOnline()
-          || (bypassRegistry != null && bypassRegistry.isBypassed(player.getUniqueId()))) {
-        return java.util.List.of();
-      }
-      World world = player.getWorld();
-      if (!world.getName().equals(worldName) || !shouldRevealInWorld(worldName)) {
-        return java.util.List.of();
-      }
-      UUID playerId = player.getUniqueId();
-      long tick = Bukkit.getCurrentTick();
-      int granted = chunkDeliveryQuota.claim(playerId, tick, MAX_CHUNK_DELIVERY_SENDS_PER_TICK,
-          MAX_CHUNK_DELIVERY_SENDS_PER_TICK);
-      Budget budget = new Budget(granted);
-      if (budget.remaining() <= 0) {
-        return chunkKeys; // 本 tick 额度已空：整批留给下一 tick
-      }
-      // 视锥与射线解耦：raycast 关闭时眼睛也不能为 null（否则 withinFrustum 恒真 → 过度显形）；
-      // 射线判定由 sendOne 内部按 raycastEnabled 自行门闸。
+      String worldName = pending.worldName();
       ProximitySelector.Eye eye = eyeOf(player);
       boolean frustum = proximity.frustumEnabled();
-      PassTally tally = new PassTally();
       RevealBatch batch = batchRevealSends ? new RevealBatch(world) : null;
-      java.util.List<Long> retry = new java.util.ArrayList<>();
       int evaluated = 0;
-      for (int i = 0; i < chunkKeys.size(); i++) {
-        if (budget.remaining() <= 0 || evaluated >= MAX_CHUNK_DELIVERY_EVALUATIONS_PER_TICK) {
-          retry.addAll(chunkKeys.subList(i, chunkKeys.size()));
-          break;
-        }
-        long packedKey = chunkKeys.get(i);
-        int chunkX = (int) (packedKey >> 32);
-        int chunkZ = (int) (long) packedKey;
-        ObfuscatedChunkIndex.ChunkEntry entry = chunkIndex.entry(worldName, chunkX, chunkZ);
-        if (entry == null || entry.size() == 0) {
-          pending.localCursors.remove(packedKey);
+      for (int left = pending.size(); left > 0 && budget.remaining() > 0
+          && evaluated < MAX_CHUNK_DELIVERY_EVALUATIONS_PER_TICK; left--) {
+        ProximityChunkQueue.Cursor cursor = pending.first();
+        ChunkKey key = cursor.key();
+        ObfuscatedChunkIndex.ChunkEntry entry = chunkIndex.entry(key);
+        if (entry == null) {
+          pending.advance(cursor, 0, 0);
           continue;
         }
         int[] locals = entry.locals();
-        int start = pending.localCursors.getOrDefault(packedKey, 0);
-        if (start >= locals.length) {
-          pending.localCursors.remove(packedKey);
-          continue;
-        }
-        int minHeight = entry.minHeight();
-        int perChunk = 0;
-        int localIndex = start;
-        for (; localIndex < locals.length; localIndex++) {
-          if (budget.remaining() <= 0 || evaluated >= MAX_CHUNK_DELIVERY_EVALUATIONS_PER_TICK
-              || perChunk >= MAX_CHUNK_DELIVERY_EVALUATIONS) {
-            break;
-          }
-          int local = locals[localIndex];
-          int x = (chunkX << 4) | (local & 15);
-          int z = (chunkZ << 4) | ((local >> 4) & 15);
-          int y = minHeight + (local >> 8);
+        int localIndex = cursor.nextLocal();
+        int end = Math.min(locals.length, localIndex + Math.min(MAX_CHUNK_DELIVERY_EVALUATIONS,
+            MAX_CHUNK_DELIVERY_EVALUATIONS_PER_TICK - evaluated));
+        while (localIndex < end && budget.remaining() > 0) {
+          int local = locals[localIndex++];
+          int x = (key.chunkX() << 4) | (local & 15);
+          int z = (key.chunkZ() << 4) | ((local >> 4) & 15);
+          int y = entry.minHeight() + (local >> 8);
           evaluated++;
-          perChunk++;
-          if (!isInstantCandidate(playerId, worldName, x, y, z)) {
+          if (!isInstantCandidate(id, worldName, x, y, z)) {
             continue;
           }
           if (frustum && !ProximitySelector.withinFrustum(eye, x, y, z,
@@ -2736,22 +2628,13 @@ public final class ProximityRevealer implements Listener {
           }
           sendOne(player, world, x, y, z, eye, budget, tally, batch, false);
         }
-        if (localIndex < locals.length) {
-          // 大区块：记住游标、下一 tick 从断点续扫（绝不从 local[0] 重来，否则队头永远消化不掉）
-          pending.localCursors.put(packedKey, localIndex);
-          retry.add(packedKey);
-        } else {
-          pending.localCursors.remove(packedKey);
-        }
+        pending.advance(cursor, localIndex, locals.length);
       }
-      flushBatch(player, batch, tally);
-      chunkDeliveryQuota.release(playerId, tick, MAX_CHUNK_DELIVERY_SENDS_PER_TICK, granted,
-          tally.sent);
-      return retry;
-    } catch (Throwable throwable) {
-      logThrottled(throwable);
-      // 异常时丢弃本批：避免「每 tick 重排同一批 → 每 tick 抛异常」的热循环，剩余交给周期巡检
-      return java.util.List.of();
+      if (pendingChunkReveals.get(id) == pending && !stopping) {
+        flushBatch(player, batch, tally);
+      }
+    } finally {
+      chunkDeliveryQuota.release(id, tick, MAX_CHUNK_DELIVERY_SENDS_PER_TICK, granted, tally.sent);
     }
   }
 
@@ -3139,7 +3022,7 @@ public final class ProximityRevealer implements Listener {
       return;
     }
     mark.scheduled = true;
-    if (Schedulers.onEntity(plugin, player, () -> retryViewChange(player))) {
+    if (Schedulers.onEntity(plugin, player, () -> retryViewChange(player, mark))) {
       return;
     }
     // 调度没跑（实体退役 / 停用竞态）：复位闸门。视野变化的补扫链由下一次移动/转向事件重建，
@@ -3147,13 +3030,10 @@ public final class ProximityRevealer implements Listener {
     mark.scheduled = false;
   }
 
-  private void retryViewChange(Player player) {
+  private void retryViewChange(Player player, ViewMark mark) {
     try {
-      if (stopping || !player.isOnline() || !proximity.viewChange().enabled()) {
-        return;
-      }
-      ViewMark mark = viewMarks.get(player.getUniqueId());
-      if (mark == null) {
+      if (stopping || !player.isOnline() || !proximity.viewChange().enabled()
+          || viewMarks.get(player.getUniqueId()) != mark) {
         return;
       }
       mark.scheduled = false;
@@ -3443,26 +3323,30 @@ public final class ProximityRevealer implements Listener {
      * 两次调用都读到满额 → 限额被突破到 {@code maxPerTick × 并发数}，防爆刷失效；后写回者还会把
      * 先写回者的扣减覆盖掉。
      *
-     * <p>语义：本 tick 未发完的额度<b>不退还</b>——预扣即代表「本 tick 这一份额度已被占用」，
-     * 方向保守（只会少发、绝不多发）。调用方若本次一个包都没发（{@code spent == 0}），可用
-     * {@link #release} 撤销这次预扣，避免让「路过但没发包」的事件白占一个 tick 的份额。
+     * <p>调用方处理完本批次后，用 {@link #release} 归还未使用的额度。
      *
      * @param wanted 本次希望领取的额度上限
      * @return 本次实际可用的额度；调用方据此创建 {@link Budget}
      */
     int claim(UUID player, long tick, int maxPerTick, int wanted) {
-      long[] slot = slots.computeIfAbsent(player, ignored -> new long[2]);
-      synchronized (slot) {
-        int available = slot[0] == tick ? (int) slot[1] : maxPerTick;
-        int granted = Math.max(0, Math.min(wanted, available));
-        slot[0] = tick;
-        slot[1] = available - granted;
-        return granted;
+      while (true) {
+        long[] slot = slots.computeIfAbsent(player, ignored -> new long[] {tick, maxPerTick});
+        synchronized (slot) {
+          // 等待锁时，另一调用可能已归还全部额度并摘掉旧槽。只从仍挂载的槽扣减。
+          if (slots.get(player) != slot) {
+            continue;
+          }
+          int available = slot[0] == tick ? (int) slot[1] : maxPerTick;
+          int granted = Math.max(0, Math.min(wanted, available));
+          slot[0] = tick;
+          slot[1] = available - granted;
+          return granted;
+        }
       }
     }
 
     /**
-     * 撤销一次「领取后一个包都没发」的预扣（{@code spent} 为实际发出的包数）。
+     * 归还未消耗的预扣额度（{@code spent} 为实际发出的包数）。
      *
      * <p>只回补本次领走的份额，且只在本 tick 内生效（tick 已推进时槽位表示的是新 tick 的额度，
      * 不得把上一 tick 的剩余加回去）。槽位回补到满额时顺手摘除条目，避免「只扫描不显形」的玩家
@@ -3492,6 +3376,10 @@ public final class ProximityRevealer implements Listener {
     /** 玩家退出时精确清理其槽位。 */
     void clear(UUID player) {
       slots.remove(player);
+    }
+
+    void clearAll() {
+      slots.clear();
     }
   }
 

@@ -119,98 +119,69 @@ public final class MikuWorkPool implements AutoCloseable {
     return !this.closed && this.queuedTasks.get() < this.queueCapacity;
   }
 
-  /**
-   * 非关键任务（邻近显形的规划 / 过期清理）的准入：要求队列至少保留 {@value #REWRITE_RESERVE_DIVISOR}
-   * 分之一的空位给区块改写。
-   *
-   * <p><b>为什么需要</b>：本池同时承载「区块改写（反矿透关键路径）」与「显形规划/过期清理（纯展示性）」。
-   * 若非关键任务只按 {@link #hasCapacity()}（有空位即可）准入，一次显形规划峰值就能把队列填满，
-   * 随后的区块改写会在 {@code !hasCapacity()} 分支被直接放行原包——矿物以真实状态下发，反矿透失效。
-   * 这里给关键路径预留 1/4 空位：非关键任务最多用到 3/4 队列，超出即本轮跳过（下周期再规划）。
-   */
+  private int spareLimit() {
+    return queueCapacity - queueCapacity / REWRITE_RESERVE_DIVISOR;
+  }
+
   public boolean hasSpareCapacity() {
-    if (this.closed) {
-      return false;
-    }
-    // 配置下限已抬到 4（cap<4 无法既预留又准入：预留 1 会让阈值降到 0 → 规划/清理永久停摆；
-    // 不预留又会让非关键任务占掉唯一改写槽位 → 窗口内区块不伪装）。
-    int reserved = this.queueCapacity / REWRITE_RESERVE_DIVISOR;
-    return this.queuedTasks.get() < this.queueCapacity - reserved;
+    return !closed && queuedTasks.get() < spareLimit();
   }
 
-  /** 提交任务；队列已满会抛 {@link java.util.concurrent.RejectedExecutionException}。 */
+  /** 规划与清理任务之间也会竞争，准入提示不能代替实际预留。 */
   public void execute(Runnable task) {
-    this.queuedTasks.incrementAndGet();
-    try {
-      this.executor.execute(() -> {
-        // 一开始执行就撤销占用：本计数只近似「排队中」的任务数（见 queuedTasks 说明）
-        this.queuedTasks.decrementAndGet();
-        task.run();
-      });
-    } catch (Throwable throwable) {
-      // 提交被拒：必须撤销刚才的 +1，否则计数会永久漂高、hasCapacity 永远返回 false
-      this.queuedTasks.decrementAndGet();
-      throw throwable;
-    }
+    int queued;
+    do {
+      queued = queuedTasks.get();
+      if (closed || queued >= spareLimit()) {
+        throw new RejectedExecutionException("改写队列已无可供后台任务使用的余量");
+      }
+    } while (!queuedTasks.compareAndSet(queued, queued + 1));
+    submit(null, task);
   }
 
-  /**
-   * 提交一个区块改写任务（登记进 {@link #pending}，执行完毕后自动解除登记）。
-   *
-   * <p>队列已满会抛 {@link java.util.concurrent.RejectedExecutionException}（登记随之解除）；
-   * {@link #close()} 时会对其中尚未开始写入的任务做放行兜底。
-   *
-   * <p><b>契约：{@code payload} 必须自行保证「恰好放行一次」原包，且在 {@code finally} 中放行。</b>
-   * 本池只负责「把 payload 跑起来」并在跑完后解除登记；它<b>不知道</b>如何放行该封包，也<b>不会</b>
-   * 替 payload 兜底放行（{@code close()} 的兜底只覆盖「已入队但尚未开始执行」的任务，见
-   * {@link #close()}）。若 payload 在放行前抛异常、或忘记放行，该封包将<b>永久卡住</b>（客户端卡在
-   * 加载界面），直到超时看门狗或停用兜底才可能被放出——因此放行动作必须放进 {@code finally}，
-   * 例如：
-   * <pre>{@code
-   * pool.execute(task, () -> {
-   *   try {
-   *     rewrite(task);          // 改写期间可能抛异常
-   *   } finally {
-   *     task.signalOnce();      // 无论成功与否都必须放行原包（signalOnce 幂等）
-   *   }
-   * });
-   * }</pre>
-   *
-   * <p>同理，payload 内取得写入权（{@link RewriteTask#tryBeginWrite()}）后若放弃改写，也必须调用
-   * {@link RewriteTask#signalOnce()} 放行——放行权一旦拿到就不会再有人替你放行。
-   */
+  /** 提交改写任务。停机与看门狗均不能抢占已开始写入的任务。 */
   public void execute(RewriteTask task, Runnable payload) {
-    // 本方法是「每个区块封包」的热路径，绝不能加锁：下面的无锁协议用两次 volatile 读闭合竞态。
-    if (this.closed) {
+    if (closed) {
       throw new RejectedExecutionException("工作池已关闭，拒绝提交区块改写任务");
     }
     pending.add(task);
-    // 登记之后再读一次 closed（第一道同名检查不够：close() 可能在本次登记之前就取走了快照）。
-    // 读到 false ⇒ close() 尚未置位 ⇒ 其「取快照」一定晚于本次登记 ⇒ 本任务必在快照内，由 close() 兜底；
-    // 读到 true ⇒ 本次登记可能落在快照之后（close 看不到它），此时由本线程自行放行——releaseOnTimeout 的
-    // CAS 保证与 close() 的兜底「恰好一个生效」，故不会漏放行也不会重复放行。放行后按「拒绝」抛给调用方，
-    // 其 fail-open 分支里的 signalOnce 幂等，重复调用无害。
-    if (this.closed) {
+    // 关停快照可能在第一次检查和登记之间取走。
+    if (closed) {
       pending.remove(task);
       task.releaseOnTimeout();
       throw new RejectedExecutionException("工作池已关闭，拒绝提交区块改写任务");
     }
-    this.queuedTasks.incrementAndGet();
+    queuedTasks.incrementAndGet();
+    submit(task, payload);
+  }
+
+  private void submit(RewriteTask task, Runnable payload) {
     try {
-      this.executor.execute(() -> {
-        // 一开始执行就撤销占用：本计数只近似「排队中」的任务数（见 queuedTasks 说明）
-        this.queuedTasks.decrementAndGet();
-        try {
+      executor.execute(() -> {
+        queuedTasks.decrementAndGet();
+        if (task == null) {
           payload.run();
+          return;
+        }
+        try {
+          if (task.isOpen()) {
+            payload.run();
+          }
         } finally {
-          pending.remove(task);
+          // payload 可提前放行。异常退出或忘记放行时必须在注销前兜底。
+          try {
+            task.signalOnce();
+          } finally {
+            pending.remove(task);
+          }
         }
       });
-    } catch (Throwable throwable) {
-      pending.remove(task);
-      // 提交被拒：撤销 +1，避免计数漂高导致 hasCapacity 永远返回 false
-      this.queuedTasks.decrementAndGet();
-      throw throwable;
+    } catch (Throwable failure) {
+      queuedTasks.decrementAndGet();
+      if (task != null) {
+        pending.remove(task);
+      }
+      throw failure;
     }
   }
 

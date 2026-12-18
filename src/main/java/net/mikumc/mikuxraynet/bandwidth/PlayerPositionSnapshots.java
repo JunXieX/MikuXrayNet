@@ -38,8 +38,7 @@ import net.mikumc.mikuxraynet.bandwidth.BlockChangeBatch.Update;
  * 无法判断距离时宁可少合并，绝不制造延迟。本类不触碰任何 Bukkit API，可离线单测。
  *
  * <p><b>方块坐标不变的提前返回</b>：判定只用到方块坐标（见 {@link #immediatePass}），因此
- * {@link #refresh} 先读回当前快照，若其方块坐标与本次完全相同就直接返回——不 new 记录、不写持有者。
- * 这样静止玩家（占绝大多数）每 tick 只剩一次字段读，省下每秒每玩家一次记录分配。
+ * {@link #refresh} 先读回当前快照。方块坐标与本次完全相同时仅更新心跳，复用同一条记录。
  * 判据是<b>同一枚</b> {@link #blockCoordinate} 纯函数同时供写入侧（是否重发）与判定侧（算距离）使用，
  * 两侧不可能漂移。
  *
@@ -73,10 +72,8 @@ final class PlayerPositionSnapshots {
   /**
    * 一次连接的持有者：位置快照 + 心跳 + 会话号。
    *
-   * <p>字段全部 volatile：位置与心跳由拥有线程每 tick 写、封包线程无锁读。两者在同一对象上，
-   * 读取侧看到的一定是「某一次连接」的数据，不会出现「新会话的世界 + 旧会话的坐标」这种跨代拼接。
-   * 位置与心跳是两次独立的 volatile 写，读者可能读到「新位置 + 上一 tick 的心跳」——那只影响
-   * {@link #isStale(UUID)} 的判定精度（最多早一个 tick 判过期，方向是 fail-open），不影响正确性。
+   * 先写位置再更新心跳。读取方在检查心跳后复核位置引用，避免旧坐标借用下一次刷新
+   * 的心跳。相同位置复用同一引用，同时允许不同连接发布相同坐标。
    */
   static final class Session {
     private final UUID playerId;
@@ -105,7 +102,7 @@ final class PlayerPositionSnapshots {
     /** 心跳是否已过期；从未刷新同样算过期。 */
     boolean isStale(long now) {
       long last = stamp;
-      return last == 0L || now - last > STALE_NANOS;
+      return position == null || now - last > STALE_NANOS;
     }
 
     void touch(long now) {
@@ -208,7 +205,7 @@ final class PlayerPositionSnapshots {
     if (!isCurrent(session)) {
       return null;
     }
-    session.touch(clock.getAsLong());
+    long now = clock.getAsLong();
     Position current = session.position;
     // positionKnown 必须一起判：黑名单世界留下的「世界名相同但坐标未知」快照不能被当成「坐标未变」而
     // 跳过发布，否则切出黑名单世界后坐标会一直是未知、近身判定永远 fail-open。
@@ -216,18 +213,18 @@ final class PlayerPositionSnapshots {
         && blockCoordinate(current.x()) == blockCoordinate(x)
         && blockCoordinate(current.y()) == blockCoordinate(y)
         && blockCoordinate(current.z()) == blockCoordinate(z)) {
-      // 仍在同一世界、同一方块：判定结果不可能改变，跳过分配与写入。
-      // 返回当前世界名（= world）：调用方只据此判断「世界是否变化」，此处不得触发丢弃。
+      session.touch(now);
       return current.world();
     }
     session.position = new Position(world, x, y, z, true);
+    session.touch(now);
     return current == null ? null : current.world();
   }
 
   /**
    * 只刷新「当前世界」、<b>不读取也不更新坐标</b>（黑名单世界专用，见类注释）。
    *
-   * <p>世界未变且坐标本已标记为未知时不发布（每 tick 零分配、零写入）；世界变化、或坐标由「已知」
+   * <p>世界未变且坐标本已标记为未知时只刷新心跳。世界变化、或坐标由「已知」
    * 转「未知」时发布一次。调用方在离开黑名单世界后改回 {@link #refresh}，即可恢复精确坐标。
    *
    * @return <b>刷新前</b>快照的世界名（原本没有快照时为 {@code null}），与 {@link #refresh} 语义一致
@@ -236,12 +233,12 @@ final class PlayerPositionSnapshots {
     if (!isCurrent(session)) {
       return null;
     }
-    session.touch(clock.getAsLong());
+    long now = clock.getAsLong();
     Position current = session.position;
-    if (current != null && !current.positionKnown() && Objects.equals(current.world(), world)) {
-      return current.world();
+    if (current == null || current.positionKnown() || !Objects.equals(current.world(), world)) {
+      session.position = new Position(world, 0.0D, 0.0D, 0.0D, false);
     }
-    session.position = new Position(world, 0.0D, 0.0D, 0.0D, false);
+    session.touch(now);
     return current == null ? null : current.world();
   }
 
@@ -262,11 +259,14 @@ final class PlayerPositionSnapshots {
    * 会骗人的地方（世界名与坐标都停留在切换前）。
    */
   boolean isStale(UUID playerId) {
-    if (playerId == null) {
-      return true;
-    }
-    Session session = sessions.get(playerId);
+    Session session = session(playerId);
     return session == null || session.isStale(clock.getAsLong());
+  }
+
+  /** 只认可读取坐标时的连接及位置记录。采样过程中换代、换位置或失效均按未知处理。 */
+  boolean isStale(Session session, Position expected) {
+    return expected == null || session == null || session.isStale(clock.getAsLong())
+        || session.position() != expected || !isCurrent(session);
   }
 
   /** 清空全部会话（插件停用）。 */

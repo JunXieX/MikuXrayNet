@@ -1,6 +1,5 @@
 package net.mikumc.mikuxraynet.concurrency;
 
-import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.logging.Level;
 import java.util.logging.Logger;
@@ -12,12 +11,7 @@ import net.mikumc.mikuxraynet.util.Constants;
  * 不持有任何 Bukkit / 封包对象。
  *
  * <p>放行（{@code signalOnce()}）必须恰好一次：重复放行会让客户端卡在加载界面，漏放行则永久卡包。
- * 因此这里用两道闸：
- * <ul>
- *   <li>{@link #gate}——仲裁「写入权」与「超时放行」的竞争：看门狗只可能在写入开始前放行，
- *       写入开始后一律由工作线程自己放行，避免「包已发出却仍在改写」的数据竞争；</li>
- *   <li>{@link #signaled}——最终兜底，保证真正调用放行动作的次数为 1。</li>
- * </ul>
+ * 写入者与超时回调共用一个状态。只有首次将状态推进至 DONE 的线程能放行。
  */
 public final class RewriteTask {
 
@@ -51,7 +45,6 @@ public final class RewriteTask {
   private final long[] occlusionStamps;
 
   private final AtomicInteger gate = new AtomicInteger(GATE_OPEN);
-  private final AtomicBoolean signaled = new AtomicBoolean();
 
   /**
    * 兼容构造：维度按主世界处理（供旧调用方与既有测试使用）。
@@ -149,48 +142,30 @@ public final class RewriteTask {
     return gate.compareAndSet(GATE_OPEN, GATE_WRITING);
   }
 
-  /**
-   * 放行封包，整条链路恰好执行一次。
-   *
-   * <p>放行即任务终结，因此把闸门一并推进到终态 {@link #GATE_DONE}（不再停留在 {@code WRITING}）。
-   * 两点理由：① 正常写入路径此前完成后闸门仍停在 {@code WRITING}，语义上像是「还在写」，容易误导；
-   * ② 终态化后，任何迟到的 {@link #releaseOnTimeout()} 都会因 CAS({@code OPEN→DONE}) 失败而返回
-   * false，不会被误计成「超时放行」（先前若在写入前直接 {@code signalOnce()}，闸门仍是 {@code OPEN}，
-   * 迟到的兜底会把已放行的任务再报一次超时）。
-   */
+  /** 写入者收尾或尚未入池时直接放行。超时与停服只能调用 releaseOnTimeout。 */
   public void signalOnce() {
-    if (signaled.compareAndSet(false, true)) {
-      gate.set(GATE_DONE);
-      // 放行动作绝不外抛：它是「恰好一次放行」的唯一执行体。若在此抛出，看门狗路径会被
-      // ScheduledFuture 静默吞掉、工作线程路径会被 FutureTask 静默吞掉——既不可观测，
-      // 又会顶掉调用方 finally 链里尚未执行的清理。CAS 已消耗，没有重试语义（多半是连接已销毁），
-      // 故按同类限流提示后静默。
-      try {
-        delivery.run();
-      } catch (Throwable throwable) {
-        if (DELIVERY_FAILURE_LOGS.incrementAndGet() <= Constants.MAX_ERROR_LOGS) {
-          LOGGER.log(Level.WARNING, "区块封包放行动作失败（该包可能未被放行，多为连接已销毁）"
-              + "（同类错误最多提示 " + Constants.MAX_ERROR_LOGS + " 次）", throwable);
-        }
-      }
+    if (gate.getAndSet(GATE_DONE) != GATE_DONE) {
+      deliver();
     }
   }
 
-  /**
-   * 「写入开始前」的原子兜底放行：仅在写入尚未开始时抢到并放行；写入中/已完成的任务由工作线程负责放行。
-   *
-   * <p>两个调用方共用同一道闸（都是「写入还没开始就必须放行，已经开始就不要抢」）：
-   * {@code MikuWorkPool} 的看门狗（超时）与 {@code close()} 的排空兜底。用 CAS 而不是
-   * 「先读状态再放行」，是为了让兜底放行与 {@link #tryBeginWrite()} 互斥——抢到者放行原包，
-   * 没抢到者交给正在写入的工作线程，绝不会出现「包已发出却仍在改写」。
-   *
-   * @return {@code true} 表示本次确实由兜底放行了原包（供超时统计使用）
-   */
+  /** 仅允许在取得写入权之前抢占，返回值用于统计实际超时。 */
   public boolean releaseOnTimeout() {
-    if (gate.compareAndSet(GATE_OPEN, GATE_DONE)) {
-      signalOnce();
-      return true;
+    if (!gate.compareAndSet(GATE_OPEN, GATE_DONE)) {
+      return false;
     }
-    return false;
+    deliver();
+    return true;
+  }
+
+  private void deliver() {
+    try {
+      delivery.run();
+    } catch (Throwable throwable) {
+      if (DELIVERY_FAILURE_LOGS.incrementAndGet() <= Constants.MAX_ERROR_LOGS) {
+        LOGGER.log(Level.WARNING, "区块封包放行动作失败（该包可能未被放行，多为连接已销毁）"
+            + "（同类错误最多提示 " + Constants.MAX_ERROR_LOGS + " 次）", throwable);
+      }
+    }
   }
 }

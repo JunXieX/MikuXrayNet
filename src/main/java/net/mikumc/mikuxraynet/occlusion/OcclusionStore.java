@@ -3,7 +3,6 @@ package net.mikumc.mikuxraynet.occlusion;
 import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.IntPredicate;
 
 /**
@@ -38,7 +37,8 @@ public final class OcclusionStore implements OcclusionRay.Lookup {
    * <p><b>为什么需要代次而不是时间戳</b>：只需要「有没有在某个时刻之后被补丁写过」这一个二值信息，
    * 单调计数比较即可，且不受系统时钟回拨影响。
    */
-  private final AtomicLong patchSequence = new AtomicLong();
+  // writeMutex 保证唯一写者。最后一次 volatile 写使整批几何对读取该代次的线程可见。
+  private volatile long patchSequence;
 
   /**
    * 每 section 最后一次被补丁写过时的代次（键 = 打包的 section 键）。
@@ -181,6 +181,9 @@ public final class OcclusionStore implements OcclusionRay.Lookup {
    */
   public void replaceSection(int chunkX, int sectionY, int chunkZ, SectionOcclusion data) {
     synchronized (writeMutex) {
+      if (closed) {
+        return;
+      }
       long key = SectionKey.packSection(chunkX, sectionY, chunkZ);
       if (data == null) {
         sections.remove(key);
@@ -221,12 +224,9 @@ public final class OcclusionStore implements OcclusionRay.Lookup {
    * {@code OcclusionPatchListener}），数组长度通常大于本次有效格数，不能再拿 {@code xs.length}
    * 当批量边界——否则会把上一包残留的坐标一起应用（把补丁写到错误的几何上）。
    *
-   * <p><b>越界语义</b>：单格的越界判定仍由 {@link SectionKey#packSection} 权威给出（抛
-   * {@link IllegalArgumentException}）。本方法<b>跳过</b>该格、继续处理后面的格，而不是让整批失败——
-   * 一个坏坐标不该连累同包其余 4095 格；跳过的格数由调用方计入失败计数。
-   *
-   * <p><b>补丁戳</b>：每个「被本批坐标覆盖」的 section 记一次代次（同一段在批内只写一次 CHM），
-   * 使随后到来的整列建表知道这一段期间被补丁改过、不能用更早的几何覆盖它。
+   * <p>越界格跳过，继续处理同包其余格。方块横坐标右移 4 位后必在 28 位范围内，只需检查段高。
+   * 同一段的连续坐标共用一次活表查询和一次补丁戳写入。段内按输入顺序更新，最后一次写入生效。
+   * 读者仍可逐格观察正在写入的位图，但新代次只在整批结束后发布。
    *
    * @return 实际应用的格数；越界坐标被跳过（不写入），由调用方计入失败计数
    */
@@ -237,42 +237,50 @@ public final class OcclusionStore implements OcclusionRay.Lookup {
     if (count > xs.length || count > ys.length || count > zs.length || count > occluding.length) {
       return 0;
     }
-    int applied = 0;
-    long stamp = 0L;
-    long lastKey = 0L;
-    boolean stamped = false;
-    // 回放条目的单段缓存（见 replayFor）：相邻格通常同段，避免逐格一次 CHM 查找 + Long 装箱
-    PatchReplay replay = null;
-    long replayKey = 0L;
     synchronized (writeMutex) {
-      for (int i = 0; i < count; i++) {
-        long key;
-        try {
-          key = SectionKey.packSection(xs[i] >> 4, ys[i] >> 4, zs[i] >> 4);
-        } catch (IllegalArgumentException outOfRange) {
-          // 越界坐标：本格不写入，继续处理后面的格（整批不因一格被拒而回滚）
+      if (closed) {
+        return 0;
+      }
+      long stamp = patchSequence + 1;
+      int applied = 0;
+      int i = 0;
+      while (i < count) {
+        int sectionY = ys[i] >> 4;
+        if (sectionY < SectionKey.SECTION_Y_MIN || sectionY > SectionKey.SECTION_Y_MAX) {
+          i++;
           continue;
         }
-        // 无几何时只留补丁，不把其余格误当成已知空气。
-        applyCellLocked(key, xs[i], ys[i], zs[i], occluding[i]);
-        if (replay == null || key != replayKey) {
-          replayKey = key;
-          replay = replayFor(key);
+        int chunkX = xs[i] >> 4;
+        int chunkZ = zs[i] >> 4;
+        long key = SectionKey.packUnchecked(chunkX, sectionY, chunkZ);
+        SectionOcclusion current = sections.get(key);
+        SectionOcclusion updated = current;
+        PatchReplay replay = replayFor(key);
+        do {
+          int cell = SectionOcclusion.packLocal(xs[i], ys[i], zs[i]);
+          // 未建表时只记回放，不能凭一个补丁把其余格当成已知空气。
+          if (updated != null) {
+            updated = applyCell(updated, cell, occluding[i]);
+          }
+          replay.record(cell, occluding[i]);
+          applied++;
+          i++;
+        } while (i < count && (xs[i] >> 4) == chunkX && (ys[i] >> 4) == sectionY
+            && (zs[i] >> 4) == chunkZ);
+        // 连续写入结束后再降级，避免一批内清空再置位时反复分配整段位图。
+        if (updated instanceof BitmapOcclusion bitmap && bitmap.isEmpty()) {
+          updated = EmptyOcclusion.INSTANCE;
         }
-        replay.record(SectionOcclusion.packLocal(xs[i], ys[i], zs[i]), occluding[i]);
-        applied++;
-        // 段戳：同一 section 在批内只写一次（MULTI_BLOCK_CHANGE 恒为同一段，故通常只有 1 次 CHM 写）
-        if (stamp == 0L) {
-          stamp = patchSequence.incrementAndGet();
+        if (updated != current) {
+          sections.put(key, updated);
         }
-        if (!stamped || key != lastKey) {
-          patchStamps.put(key, stamp);
-          lastKey = key;
-          stamped = true;
-        }
+        patchStamps.put(key, stamp);
       }
+      if (applied != 0) {
+        patchSequence = stamp;
+      }
+      return applied;
     }
-    return applied;
   }
 
   /**
@@ -294,9 +302,14 @@ public final class OcclusionStore implements OcclusionRay.Lookup {
   public long[] patchStamps(int chunkX, int minSectionY, int chunkZ, int sectionCount) {
     int count = Math.max(0, sectionCount);
     long[] stamps = new long[count];
-    for (int i = 0; i < count; i++) {
-      Long stamp = patchStamps.get(SectionKey.packUnchecked(chunkX, minSectionY + i, chunkZ));
-      stamps[i] = stamp == null ? 0L : stamp;
+    if (!patchStamps.isEmpty()) {
+      for (int i = 0; i < count; i++) {
+        int sectionY = minSectionY + i;
+        if (sectionY >= SectionKey.SECTION_Y_MIN && sectionY <= SectionKey.SECTION_Y_MAX) {
+          Long stamp = patchStamps.get(SectionKey.packUnchecked(chunkX, sectionY, chunkZ));
+          stamps[i] = stamp == null ? 0L : stamp;
+        }
+      }
     }
     return stamps;
   }
@@ -308,7 +321,7 @@ public final class OcclusionStore implements OcclusionRay.Lookup {
    * 与 {@link #patchStamps} 不同，它是一次 O(1) 读，不需要按 section 查询。
    */
   public long patchGeneration() {
-    return patchSequence.get();
+    return patchSequence;
   }
 
   private PatchReplay replayFor(long key) {
@@ -334,31 +347,17 @@ public final class OcclusionStore implements OcclusionRay.Lookup {
     patchStamps.remove(key);
   }
 
-  private void applyCellLocked(long key, int x, int y, int z, boolean occluding) {
-    SectionOcclusion current = sections.get(key);
-    if (current == null) {
-      return;
-    }
+  private static SectionOcclusion applyCell(SectionOcclusion current, int cell, boolean occluding) {
     BitmapOcclusion bitmap;
-    if (current.isEmpty()) {
-      if (!occluding) {
-        return;
-      }
-      bitmap = new BitmapOcclusion();
-    } else if (current.isSolid()) {
-      if (occluding) {
-        return;
-      }
-      bitmap = BitmapOcclusion.solid();
+    if (current instanceof BitmapOcclusion existing) {
+      bitmap = existing;
+    } else if (current.isSolid() == occluding) {
+      return current;
     } else {
-      bitmap = (BitmapOcclusion) current;
+      bitmap = occluding ? new BitmapOcclusion() : BitmapOcclusion.solid();
     }
-    bitmap.setOccluding(x, y, z, occluding);
-    if (bitmap.isEmpty()) {
-      sections.put(key, EmptyOcclusion.INSTANCE);
-    } else if (bitmap != current) {
-      sections.put(key, bitmap);
-    }
+    bitmap.setPacked(cell, occluding);
+    return bitmap;
   }
 
   /**
@@ -398,22 +397,19 @@ public final class OcclusionStore implements OcclusionRay.Lookup {
    * <p><b>戳为空时照常发布</b>：空戳说明该列被 {@link #removeColumn}/{@link #clear} 摘除过（不是补丁），
    * 此时必须恢复数据，否则该段会退回「缺数据 = 遮挡」，把玩家眼前的矿永久藏住。
    *
-   * <p><b>只有「活表里确有该段数据」才允许跳过</b>：戳只记录「该段被补丁覆盖过」，而<b>打断</b>类补丁
-   * 在「活表里本无该段」时不会建条目（{@code applyCellLocked} 早退），却仍会记戳。若此时也跳过，
-   * 这轮整列发布结束后该段依然为空 → 显形侧按「缺数据 = 遮挡」判定 → 该段内的矿永不显形。
-   * 因此跳过条件是「戳变了 <b>且</b> 活表有数据」；戳变了但没有数据时照常发布（没有补丁状态可保，
-   * 宁可写入解码时刻的几何，也不能让整段留空）。
+   * <p>仅在戳变动且段已存在时跳过。缺失段收到补丁时只记戳和回放，不据此猜测其余格。
+   * 这类段仍需先合并补丁再发布，避免一直缺少几何数据。
    *
    * @param stamps 建表前取的戳快照；{@code null} = 不做比较（等价于旧行为）
    * @return 因期间有补丁而被跳过覆盖的段数（调用方计入 RewriteStats.occlusionPublishSkipped 供诊断）
    */
   public int restoreColumn(int chunkX, int minSectionY, int chunkZ, SectionOcclusion[] column,
       long[] stamps) {
-    if (closed) {
-      return 0; // 世界已卸载：丢弃本次发布（见 closed 字段说明）
-    }
     int skipped = 0;
     synchronized (writeMutex) {
+      if (closed) {
+        return 0;
+      }
       for (int i = 0; i < column.length; i++) {
         int sectionY = minSectionY + i;
         if (sectionY < SectionKey.SECTION_Y_MIN || sectionY > SectionKey.SECTION_Y_MAX) {
@@ -462,6 +458,9 @@ public final class OcclusionStore implements OcclusionRay.Lookup {
     }
     int filled = 0;
     synchronized (writeMutex) {
+      if (closed) {
+        return 0;
+      }
       for (int i = 0; i < column.length; i++) {
         int sectionY = minSectionY + i;
         if (sectionY < SectionKey.SECTION_Y_MIN || sectionY > SectionKey.SECTION_Y_MAX) {

@@ -89,6 +89,33 @@ class OcclusionRayTest {
   }
 
   @Test
+  void negativeAxisStopsAtExactIntegerEndpointWhenOtherAxesTie() {
+    // 终点在 x=0、y=1 的交线上。两格相邻，x=-1 只在射线延长线上。
+    assertTrue(lineOfSight(world((x, y, z) -> x < 0),
+        0.5, 0.5, 0.5, 0, 1, 0.5, 0, 0, FAR));
+    // 已跨过若干格才抵达 x=0，原算法仍会多走入负区块。
+    assertTrue(lineOfSight(world((x, y, z) -> x < 0),
+        2.5, 0.5, 0.5, 0, 3, 0.5, 0, 0, FAR));
+    assertFalse(lineOfSight(world((x, y, z) -> x == 1 && y == 1),
+        2.5, 0.5, 0.5, 0, 3, 0.5, 0, 0, FAR));
+    assertTrue(lineOfSight(world((x, y, z) -> y < -16),
+        0.5, -13.5, 0.5, 0.5, -16, 3, 0, 0, FAR));
+  }
+
+  @Test
+  void nestedRayCannotReplaceTheOuterSectionLookup() {
+    var ray = new OcclusionRay();
+    OcclusionRay.Lookup outer = (cx, sy, cz) -> {
+      if (cx == 0) {
+        assertTrue(ray.hasLineOfSight(null, 1, 1, 1, 4, 1, 1, 0, 0, FAR));
+        return EmptyOcclusion.INSTANCE;
+      }
+      return SolidOcclusion.INSTANCE;
+    };
+    assertFalse(ray.hasLineOfSight(outer, 0.5, 0.5, 0.5, 18.5, 0.5, 0.5, 0, 0, FAR));
+  }
+
+  @Test
   void diagonalRayIsBlockedByPerpendicularWall() {
     WorldOcclusion wall = (x, y, z) -> x == 2;
     assertFalse(lineOfSight(world(wall), 0.5, 0.5, 0.5, 5.5, 5.5, 5.5, 0, 0, FAR));

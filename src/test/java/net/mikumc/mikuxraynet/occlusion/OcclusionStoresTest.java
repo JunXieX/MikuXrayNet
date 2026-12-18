@@ -5,7 +5,12 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.util.concurrent.Callable;
+import java.util.concurrent.FutureTask;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.locks.LockSupport;
 import org.junit.jupiter.api.Test;
 
 /**
@@ -81,6 +86,84 @@ class OcclusionStoresTest {
     stores.reactivate("room");
     assertNotNull(stores.of("room"), "世界重新加载后必须能重建表（否则该世界永远没有遮挡数据）");
     assertNull(stores.of("room").section(0, 0, 0), "重建出来的是空表，不得残留旧世界的几何");
+  }
+
+  @Test
+  void retiringStoreCannotBeRecreatedWhileItsWriteLockIsBusy() throws Exception {
+    var stores = new OcclusionStores();
+    OcclusionStore old = stores.of("room");
+    old.restoreColumn(0, 0, 0, new SectionOcclusion[] {SolidOcclusion.INSTANCE});
+    FutureTask<Void> retiring;
+    OcclusionStore fresh;
+    synchronized (writeMutex(old)) {
+      retiring = blockedWriter(() -> {
+        stores.removeWorld("room");
+        return null;
+      });
+      assertTrue(old.isClosed());
+      assertNull(stores.lookup("room"));
+      assertNull(stores.of("room"), "旧表等写锁期间，迟到的建表任务必须看见墓碑");
+      stores.reactivate("room");
+      fresh = stores.of("room");
+      assertNotNull(fresh);
+      assertNotSame(old, fresh);
+    }
+    retiring.get(5, TimeUnit.SECONDS);
+    assertEquals(0, old.loadedSectionCount());
+    assertSame(fresh, stores.of("room"), "旧表清理结束不能再次注销新表");
+  }
+
+  @Test
+  void writersQueuedBeforeCloseCannotRepopulateTheStore() throws Exception {
+    var stores = new OcclusionStores();
+    OcclusionStore old = stores.of("room");
+    SectionOcclusion[] column = {SolidOcclusion.INSTANCE};
+    FutureTask<Integer> patch, publish, fill;
+    synchronized (writeMutex(old)) {
+      patch = blockedWriter(() -> old.setBlocksOccluding(
+          new int[] {1}, new int[] {2}, new int[] {3}, new boolean[] {true}, 1));
+      publish = blockedWriter(() -> old.restoreColumn(0, 0, 0, column, new long[1]));
+      fill = blockedWriter(() -> old.restoreMissingColumn(1, 0, 0, column));
+      // 当前线程可重入写锁，保证关闭和清空先于三位排队写者。
+      stores.removeWorld("room");
+    }
+    assertEquals(0, patch.get(5, TimeUnit.SECONDS).intValue());
+    assertEquals(0, publish.get(5, TimeUnit.SECONDS).intValue());
+    assertEquals(0, fill.get(5, TimeUnit.SECONDS).intValue());
+    assertEquals(0L, old.patchGeneration());
+    assertEquals(0L, old.patchStamps(0, 0, 0, 1)[0]);
+    assertEquals(0, old.loadedSectionCount());
+  }
+
+  @Test
+  void clearClosesOldReferencesAndLeavesTheRegistryReusable() {
+    var stores = new OcclusionStores();
+    OcclusionStore old = stores.of("room");
+    stores.clear();
+    old.restoreColumn(0, 0, 0, new SectionOcclusion[] {SolidOcclusion.INSTANCE});
+    assertTrue(old.isClosed());
+    assertEquals(0, old.loadedSectionCount());
+    assertNull(stores.lookup("room"));
+    assertNotSame(old, stores.of("room"));
+  }
+
+  // 反射只用于占住写锁以编排时序。建表、补丁、卸载与读取均调用生产入口。
+  private static Object writeMutex(OcclusionStore store) throws ReflectiveOperationException {
+    var field = OcclusionStore.class.getDeclaredField("writeMutex");
+    field.setAccessible(true);
+    return field.get(store);
+  }
+
+  private static <T> FutureTask<T> blockedWriter(Callable<T> operation) {
+    var task = new FutureTask<>(operation);
+    Thread thread = Thread.ofPlatform().daemon().start(task);
+    long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+    while (thread.getState() != Thread.State.BLOCKED && !task.isDone()
+        && System.nanoTime() - deadline < 0) {
+      LockSupport.parkNanos(100_000L);
+    }
+    assertEquals(Thread.State.BLOCKED, thread.getState(), "写者必须已排队等待写锁");
+    return task;
   }
 
   @Test

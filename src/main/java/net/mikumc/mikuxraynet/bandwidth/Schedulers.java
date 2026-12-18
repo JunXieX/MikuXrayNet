@@ -1,5 +1,6 @@
 package net.mikumc.mikuxraynet.bandwidth;
 
+import io.papermc.paper.threadedregions.scheduler.EntityScheduler;
 import io.papermc.paper.threadedregions.scheduler.ScheduledTask;
 import java.util.concurrent.atomic.AtomicBoolean;
 import org.bukkit.entity.Entity;
@@ -89,8 +90,20 @@ public final class Schedulers {
   public static ScheduledTask repeatOnEntity(Plugin plugin, Entity entity, long delayTicks,
       long periodTicks, Runnable task, Runnable retired) {
     try {
-      return entity.getScheduler().runAtFixedRate(plugin, scheduled -> task.run(), retired, delayTicks,
-          periodTicks);
+      return repeatOnScheduler(plugin, entity.getScheduler(), delayTicks, periodTicks, task, retired);
+    } catch (IllegalPluginAccessException disabled) {
+      noticeRejected(plugin);
+      return null;
+    } catch (Throwable ignored) {
+      return null;
+    }
+  }
+
+  /** 使用判定任务归属时的同一调度器，避免登记期间实体重建导致句柄与 owner 不符。 */
+  static ScheduledTask repeatOnScheduler(Plugin plugin, EntityScheduler owner, long delayTicks,
+      long periodTicks, Runnable task, Runnable retired) {
+    try {
+      return owner.runAtFixedRate(plugin, scheduled -> task.run(), retired, delayTicks, periodTicks);
     } catch (IllegalPluginAccessException disabled) {
       // 插件已停用：与 onEntity 一样不再完全静默（一次性 WARN）
       noticeRejected(plugin);

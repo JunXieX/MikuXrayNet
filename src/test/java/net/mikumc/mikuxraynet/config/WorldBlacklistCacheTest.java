@@ -128,12 +128,27 @@ class WorldBlacklistCacheTest {
     assertTrue(WorldBlacklistConfig.isBlacklistedNow("spawn"), "旧名单：spawn 命中（结果进入旧实例缓存）");
     assertFalse(WorldBlacklistConfig.isBlacklistedNow("arena"), "旧名单：arena 不命中（同样被缓存）");
 
-    // 模拟热重载：publish 换实例 → 旧实例连同它的 resultCache 一起不可达，新实例重新判定。
+    // 纯精确名直接查索引。换实例后，新索引必须立即生效。
     WorldBlacklistConfig.publish(blacklist("world-blacklist: [arena]\n"));
     assertFalse(WorldBlacklistConfig.isBlacklistedNow("spawn"),
         "热重载后旧实例缓存不得残留（缓存是实例字段，随 publish 重建）");
     assertTrue(WorldBlacklistConfig.isBlacklistedNow("arena"),
         "热重载后新名单立即生效（含此前被判为不命中的世界）");
+  }
+
+  @Test
+  void reloadDropsPositiveAndNegativeGlobResults() {
+    var first = WorldBlacklistConfig.fromPatterns(List.of("spawn", "mine_*"));
+    WorldBlacklistConfig.publish(first);
+    assertTrue(WorldBlacklistConfig.isBlacklistedNow("mine_1"));
+    assertFalse(WorldBlacklistConfig.isBlacklistedNow("hub_1"));
+
+    WorldBlacklistConfig.publish(WorldBlacklistConfig.fromPatterns(List.of("spawn", "hub_*")));
+    assertFalse(WorldBlacklistConfig.isBlacklistedNow("mine_1"));
+    assertTrue(WorldBlacklistConfig.isBlacklistedNow("hub_1"));
+    assertTrue(WorldBlacklistConfig.isBlacklistedNow("spawn"));
+    assertTrue(first.isBlacklisted("mine_1"));
+    assertFalse(first.isBlacklisted("hub_1"));
   }
 
   @Test

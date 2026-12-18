@@ -1,12 +1,14 @@
 package net.mikumc.mikuxraynet.command;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.lang.reflect.Proxy;
 import java.util.List;
 import java.util.Set;
 import net.mikumc.mikuxraynet.util.Constants;
+import net.mikumc.mikuxraynet.util.Diagnostics;
 import net.mikumc.mikuxraynet.util.SparkDumpCapture;
 import org.bukkit.command.CommandSender;
 import org.junit.jupiter.api.Test;
@@ -168,5 +170,36 @@ class MikuCommandDumpTest {
               return null;
           }
         });
+  }
+
+  @Test
+  void numericWindowIsImmutableAndLateTimeoutCannotOverwriteSpark() {
+    var samples = new java.util.ArrayList<Diagnostics.Sample>();
+    var sample = new Diagnostics.Sample(20.0, 4.0, 10, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16);
+    samples.add(sample);
+    var window = new Diagnostics.DumpWindow(null, samples, 10_000, "environment");
+    var results = new MikuCommand.DumpResults();
+    assertTrue(results.publishWindow(window));
+    samples.clear();
+    assertFalse(results.ready());
+    assertTrue(results.publishSpark("complete"));
+    assertFalse(results.publishSpark("timeout"));
+    assertTrue(results.ready());
+    assertEquals("complete", results.spark());
+    assertEquals(List.of(sample), results.window().samples());
+    assertEquals("environment", results.window().runtimeSection());
+    assertEquals(10_000L, results.window().durationMillis());
+  }
+
+  @Test
+  void sparkAloneNeverCompletesDumpAndFirstWindowWins() {
+    var results = new MikuCommand.DumpResults();
+    assertTrue(results.publishSpark(null));
+    assertFalse(results.ready());
+    assertTrue(results.publishWindow(new Diagnostics.DumpWindow(null, List.of(), 20_000, "first")));
+    assertFalse(results.publishWindow(new Diagnostics.DumpWindow(null, List.of(), 30_000, "late")));
+    assertTrue(results.ready());
+    assertEquals("", results.spark());
+    assertEquals("first", results.window().runtimeSection());
   }
 }

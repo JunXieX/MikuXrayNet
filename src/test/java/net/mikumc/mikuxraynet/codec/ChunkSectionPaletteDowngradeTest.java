@@ -282,4 +282,29 @@ class ChunkSectionPaletteDowngradeTest {
     System.arraycopy(data, offset, out, 0, length);
     return out;
   }
+
+  @Test
+  void directStateSetResetsAcrossSectionsAndKeepsThe256EntryBoundary() {
+    int[] states = new int[4096];
+    for (int i = 0; i < states.length; i++) {
+      states[i] = 1 + ((i * 31) & 255);
+    }
+    int[] overflow = states.clone();
+    overflow[4095] = 257;
+    byte[] source = new TestChunkBuilder(MODERN)
+        .directSection(15, 4096, 0, overflow, 0, new int[] {1})
+        .directSection(15, 4096, 0, states, 0, new int[] {1})
+        .directSection(15, 4096, 0, states, 0, new int[] {1}).build();
+    try (Chunk chunk = codec().decode(source, 3)) {
+      assertFalse(chunk.getSection(0).downgradePalette(false));
+      assertArrayEquals(overflow, chunk.getSection(0).readAllBlockStates());
+      for (int i = 1; i < 3; i++) {
+        ChunkSection section = chunk.getSection(i);
+        assertTrue(section.downgradePalette(i == 1));
+        assertEquals(8, section.bitsPerBlock());
+        assertEquals(256, section.paletteSize());
+        assertArrayEquals(states, section.readAllBlockStates());
+      }
+    }
+  }
 }

@@ -3,6 +3,7 @@ package net.mikumc.mikuxraynet.cache;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -114,6 +115,75 @@ class RegionFileEvictionTest {
       assertEquals(2, loaded.size(), "驱逐后 loaded.size() 必须收敛到 bucketCacheSize");
     } finally {
       region.close();
+    }
+  }
+
+  @Test
+  void compactStreamsColdRecordsWithoutDisplacingTheHotSlot(@TempDir Path dir) throws Exception {
+    Path path = dir.resolve("r.0.0.b_linear");
+    try (RegionFile writer = RegionFile.open(path, 8)) {
+      for (int i = 0; i < 8; i++) {
+        writer.put(i, entry(i + 1));
+      }
+    }
+    try (RegionFile region = RegionFile.open(path, 1)) {
+      var hot = region.get(0);
+      assertNotNull(hot);
+      Map<Integer, Boolean> loaded = loadedOf(region);
+      assertEquals(1, region.compact((index, value) -> {
+        assertEquals(1, loaded.size(), "冷槽不得在压缩中挤进 LRU");
+        return index != 3;
+      }));
+      assertSame(hot, region.get(0), "压缩后保留原有热槽");
+      assertEquals(7, region.countEntriesOnDisk());
+    }
+    try (RegionFile reader = RegionFile.open(path, 1)) {
+      assertEquals(7, reader.diskEntryBaseline());
+      assertEquals(8, reader.get(7).configHash());
+    }
+  }
+
+  @Test
+  void abortedFilterPreservesDirtySlotsAndOldIndex(@TempDir Path dir) throws Exception {
+    Path path = dir.resolve("r.0.0.b_linear");
+    try (RegionFile region = RegionFile.open(path, 2)) {
+      region.put(0, entry(1));
+      region.put(1, entry(2));
+      region.flushDirty();
+      region.put(0, entry(3));
+      long size = region.sizeBytes();
+      assertThrows(IllegalStateException.class, () -> region.compact((index, value) -> {
+        if (index == 1) {
+          throw new IllegalStateException("中止本次压缩");
+        }
+        return false;
+      }));
+      assertFalse(region.isCompacting());
+      assertFalse(Files.exists(dir.resolve("r.0.0.b_linear.tmp")));
+      assertEquals(size, region.sizeBytes());
+      assertTrue(region.isDirty());
+      assertEquals(3, region.get(0).configHash(), "未提交的过滤不能清空内存中最新的写入");
+    }
+    try (RegionFile reader = RegionFile.open(path, 2)) {
+      assertEquals(3, reader.get(0).configHash());
+      assertEquals(2, reader.get(1).configHash());
+    }
+  }
+
+  @Test
+  void compactReadFailureNeverReplacesTheOriginalFile(@TempDir Path dir) throws Exception {
+    Path path = dir.resolve("r.0.0.b_linear");
+    try (RegionFile writer = RegionFile.open(path, 1)) {
+      writer.put(0, entry(7));
+    }
+    try (RegionFile region = RegionFile.open(path, 1)) {
+      region.killChannelForTest();
+      assertThrows(IOException.class, () -> region.compact(null));
+      assertFalse(Files.exists(dir.resolve("r.0.0.b_linear.tmp")));
+      assertFalse(region.isCompacting());
+    }
+    try (RegionFile reader = RegionFile.open(path, 1)) {
+      assertEquals(7, reader.get(0).configHash(), "读盘失败不能把完整缓存替换为空表");
     }
   }
 

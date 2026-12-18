@@ -179,4 +179,39 @@ class MikuWorkPoolCloseTest {
       assertEquals(0, watchdog.getQueue().size());
     }
   }
+
+  @Test
+  @Timeout(10)
+  void backgroundAdmissionPreservesTheLastSlotForChunkRewrite() throws Exception {
+    var entered = new CountDownLatch(1);
+    var resume = new CountDownLatch(1);
+    var released = new CountDownLatch(1);
+    try (var pool = new MikuWorkPool(1, 4)) {
+      pool.execute(() -> {
+        entered.countDown();
+        try {
+          resume.await();
+        } catch (InterruptedException interrupted) {
+          Thread.currentThread().interrupt();
+        }
+      });
+      assertTrue(entered.await(2, TimeUnit.SECONDS));
+      for (int i = 0; i < 3; i++) {
+        pool.execute(() -> { });
+      }
+      assertFalse(pool.hasSpareCapacity());
+      org.junit.jupiter.api.Assertions.assertThrows(java.util.concurrent.RejectedExecutionException.class,
+          () -> pool.execute(() -> { }));
+      assertTrue(pool.hasCapacity());
+      var task = new RewriteTask(0, 0, "world", -64, 24, 10_000, released::countDown);
+      pool.execute(task, () -> { });
+      assertFalse(pool.hasCapacity());
+      resume.countDown();
+      assertTrue(released.await(2, TimeUnit.SECONDS));
+      assertFalse(task.isOpen());
+      assertTrue(pool.hasSpareCapacity());
+    } finally {
+      resume.countDown();
+    }
+  }
 }

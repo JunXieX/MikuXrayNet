@@ -1,6 +1,7 @@
 package net.mikumc.mikuxraynet.antixray;
 
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Set;
 import java.util.UUID;
@@ -123,10 +124,20 @@ final class ChunkReplayCoordinator<P, W, B> {
   private final ChunkChangeJournal changeJournal;
   private final Bridge<P, W, B> bridge;
   private final Set<ChunkChangeJournal.Receiver> scheduled = ConcurrentHashMap.newKeySet();
-  private final ConcurrentHashMap<UUID, Set<ChunkChangeJournal.Column>> refreshColumns = new ConcurrentHashMap<>();
-  private final Set<RetryKey> refreshFollowUp = ConcurrentHashMap.newKeySet();
+  // 同一玩家的占位、迟到标记与最后一列的摘除都在一次 compute 中完成，调度始终在锁外。
+  private final ConcurrentHashMap<UUID, HashMap<ChunkChangeJournal.Column, Refresh>> refreshColumns =
+      new ConcurrentHashMap<>();
 
-  private record RetryKey(UUID playerId, ChunkChangeJournal.Column column) {
+  private static final class Refresh {
+    private final UUID playerId;
+    private final ChunkChangeJournal.Column column;
+    private Acquire result;
+    private volatile boolean lateWrite;
+
+    private Refresh(UUID playerId, ChunkChangeJournal.Column column) {
+      this.playerId = playerId;
+      this.column = column;
+    }
   }
 
   ChunkReplayCoordinator(ChunkChangeJournal changeJournal, Bridge<P, W, B> bridge) {
@@ -155,8 +166,11 @@ final class ChunkReplayCoordinator<P, W, B> {
   }
 
   void schedule(P player, UUID playerId, ChunkChangeJournal.Receiver receiver, long delayTicks) {
+    if (!changeJournal.owns(playerId, receiver)) {
+      return;
+    }
     if (!bridge.active()) {
-      retire(playerId);
+      retire(playerId, receiver);
       return;
     }
     if (!scheduled.add(receiver)) {
@@ -164,7 +178,7 @@ final class ChunkReplayCoordinator<P, W, B> {
     }
     Runnable retired = () -> {
       scheduled.remove(receiver);
-      retire(playerId);
+      retire(playerId, receiver);
     };
     boolean accepted = false;
     try {
@@ -179,28 +193,32 @@ final class ChunkReplayCoordinator<P, W, B> {
     if (!accepted) {
       scheduled.remove(receiver);
       bridge.failed(null, "player-schedule", null);
-      // 瞬时拒收绝不清空 ready：每一列直接尝试目标 region 的整列兜底。
-      for (ChunkChangeJournal.Ticket ticket : changeJournal.ready(receiver)) {
-        refreshTicket(player, playerId, ticket, delay -> {
-          if (delay > 0 || changeJournal.continueDrain(receiver)) {
-            schedule(player, playerId, receiver, delay);
-          }
-        });
+      // ready 留在日志中，全部区域回调结束后统一重排，避免每列都调度仍在刷新中的其它列。
+      List<ChunkChangeJournal.Ticket> tickets = changeJournal.ready(receiver);
+      if (tickets.isEmpty()) {
+        if (changeJournal.continueDrain(receiver)) {
+          schedule(player, playerId, receiver, 1L);
+        }
+        return;
       }
-      if (changeJournal.ready(receiver).isEmpty() && changeJournal.continueDrain(receiver)) {
-        schedule(player, playerId, receiver, 1L);
+      Round round = new Round(player, playerId, receiver, tickets.size());
+      for (ChunkChangeJournal.Ticket ticket : tickets) {
+        refreshTicket(player, playerId, ticket, round::done);
       }
     }
   }
 
   private void drain(P player, UUID playerId, ChunkChangeJournal.Receiver receiver) {
+    if (!changeJournal.owns(playerId, receiver)) {
+      return;
+    }
     if (!bridge.active()) {
-      retire(playerId);
+      retire(playerId, receiver);
       return;
     }
     Session<W> session = bridge.session(player);
     if (session == null) {
-      retire(playerId);
+      retire(playerId, receiver);
       return;
     }
     List<ChunkChangeJournal.Ticket> tickets = new ArrayList<>(MAX_COLUMNS_PER_TICK);
@@ -247,6 +265,10 @@ final class ChunkReplayCoordinator<P, W, B> {
         action.run();
       }
     });
+    // Paper 上可能已经同步执行完，无须再为本次操作排一个超时任务。
+    if (completed.get()) {
+      return;
+    }
     try {
       if (!bridge.scheduleGlobal(() -> {
         if (completed.compareAndSet(false, true)) {
@@ -289,7 +311,7 @@ final class ChunkReplayCoordinator<P, W, B> {
     }
     final int count;
     final int[] cells;
-    final List<B> states;
+    final ArrayList<B> states;
     final long[] cellRevisions;
     try {
       if (!bridge.chunkLoaded(world, column)) {
@@ -327,13 +349,15 @@ final class ChunkReplayCoordinator<P, W, B> {
       return;
     }
     returnToPlayer(player, playerId, ticket, () -> {
-      if (!changeJournal.isCurrent(playerId, ticket)) {
+      if (!changeJournal.isCurrent(playerId, ticket) || !valid(playerId, column)) {
+        // 玩家可能在两跳之间离开又回到同一世界，世界引用相同也要核对会话代次。
+        changeJournal.finish(ticket, false);
         round.done(0L);
         return;
       }
       Session<W> current = bridge.session(player);
       if (current == null) {
-        retire(playerId);
+        retire(playerId, ticket.receiver);
         round.done(0L);
         return;
       }
@@ -344,10 +368,13 @@ final class ChunkReplayCoordinator<P, W, B> {
         return;
       }
       try {
-        bridge.send(player, column, cells, count, states);
-        changeJournal.acknowledge(ticket, cells, count, cellRevisions);
+        int kept = changeJournal.retainCurrent(ticket, cells, count, cellRevisions, states);
+        if (kept > 0) {
+          bridge.send(player, column, cells, kept, states);
+          changeJournal.acknowledge(ticket, cells, kept, cellRevisions);
+        }
         ticket.retries = 0;
-        if (changeJournal.finish(ticket, true)) {
+        if (changeJournal.finish(ticket, true) && kept > 0) {
           bridge.delivered(player, column);
         }
         round.done(0L);
@@ -360,7 +387,7 @@ final class ChunkReplayCoordinator<P, W, B> {
 
   private void returnToPlayer(P player, UUID playerId, ChunkChangeJournal.Ticket ticket,
       Runnable action, Round round) {
-    Runnable retired = () -> retire(playerId);
+    Runnable retired = () -> retire(playerId, ticket.receiver);
     try {
       if (bridge.schedulePlayer(player, action, retired, 0L)) {
         return;
@@ -389,48 +416,52 @@ final class ChunkReplayCoordinator<P, W, B> {
 
   private enum Acquire { ACQUIRED, DUPLICATE, FULL }
 
-  private Acquire acquireRefresh(RetryKey key) {
-    Set<ChunkChangeJournal.Column> columns =
-        refreshColumns.computeIfAbsent(key.playerId(), ignored -> ConcurrentHashMap.newKeySet());
-    synchronized (columns) {
-      if (columns.contains(key.column())) {
-        return Acquire.DUPLICATE;
+  private Acquire acquireRefresh(Refresh key, boolean lateWrite) {
+    refreshColumns.compute(key.playerId, (id, columns) -> {
+      if (columns == null) {
+        columns = new HashMap<>();
       }
-      if (columns.size() >= MAX_REFRESH_COLUMNS_PER_PLAYER) {
-        return Acquire.FULL;
+      Refresh current = columns.get(key.column);
+      if (current != null) {
+        current.lateWrite |= lateWrite;
+        key.result = Acquire.DUPLICATE;
+      } else if (columns.size() >= MAX_REFRESH_COLUMNS_PER_PLAYER) {
+        key.result = Acquire.FULL;
+      } else {
+        columns.put(key.column, key);
+        key.result = Acquire.ACQUIRED;
       }
-      columns.add(key.column());
-      return Acquire.ACQUIRED;
+      return columns;
+    });
+    return key.result;
+  }
+
+  private void releaseRefresh(Refresh key, boolean followUp) {
+    refreshColumns.computeIfPresent(key.playerId, (id, columns) -> {
+      columns.remove(key.column, key);
+      return columns.isEmpty() ? null : columns;
+    });
+    // 摘除后新请求只会写入新占位，旧占位的迟到标记已经固定。
+    if (followUp && key.lateWrite) {
+      evicted(key.playerId, key.column);
     }
   }
 
-  private void releaseRefresh(RetryKey key, boolean followUp) {
-    Set<ChunkChangeJournal.Column> columns = refreshColumns.get(key.playerId());
-    if (columns != null) {
-      synchronized (columns) {
-        columns.remove(key.column());
-        if (columns.isEmpty()) {
-          refreshColumns.remove(key.playerId(), columns);
-        }
-      }
+  private void retire(UUID playerId, ChunkChangeJournal.Receiver receiver) {
+    // 退出事件先清 journal。重连后同一 UUID 已对应新的接收者，迟到的实体回调不能清掉它。
+    if (!changeJournal.owns(playerId, receiver)) {
+      return;
     }
-    boolean lateWrite = refreshFollowUp.remove(key);
-    if (followUp && lateWrite) {
-      evicted(key.playerId(), key.column());
-    }
-  }
-
-  private void retire(UUID playerId) {
     refreshColumns.remove(playerId);
-    refreshFollowUp.removeIf(key -> key.playerId().equals(playerId));
     bridge.retire(playerId);
   }
 
   private boolean valid(UUID playerId, ChunkChangeJournal.Column column) {
-    if (!bridge.active() || bridge.sessionId(playerId) < 0) {
+    if (!bridge.active()) {
       return false;
     }
-    return (column.generation() == 0L || bridge.sessionId(playerId) == column.generation())
+    long session = bridge.sessionId(playerId);
+    return session >= 0 && (column.generation() == 0L || session == column.generation())
         && bridge.world(playerId, column) != null;
   }
 
@@ -468,7 +499,7 @@ final class ChunkReplayCoordinator<P, W, B> {
         } else {
           retryTicket(player, playerId, ticket, "refresh-empty", completion);
         }
-      }, () -> retire(playerId), 0L)) {
+      }, () -> retire(playerId, ticket.receiver), 0L)) {
         return;
       }
     } catch (RuntimeException ex) {
@@ -481,16 +512,27 @@ final class ChunkReplayCoordinator<P, W, B> {
   private void refreshTicket(P player, UUID playerId, ChunkChangeJournal.Ticket ticket,
       Completion completion) {
     ChunkChangeJournal.Column column = ticket.column;
-    RetryKey key = new RetryKey(playerId, column);
+    Refresh key = new Refresh(playerId, column);
     if (!changeJournal.isCurrent(playerId, ticket) || !valid(playerId, column)) {
       changeJournal.finish(ticket, false);
       completion.done(0L);
       return;
     }
-    Acquire acquired = acquireRefresh(key);
+    Acquire acquired = acquireRefresh(key, false);
     if (acquired == Acquire.DUPLICATE) {
-      changeJournal.finish(ticket, true);
-      completion.done(0L);
+      // 同列刷新还在执行。若立即 done，玩家调度拒收会同步回到此分支，在区域有机会运行前耗尽栈。
+      try {
+        if (bridge.scheduleGlobal(() -> {
+          changeJournal.finish(ticket, true);
+          completion.done(0L);
+        }, 1L)) {
+          return;
+        }
+      } catch (RuntimeException ex) {
+        bridge.failed(column, "refresh-busy", ex);
+      }
+      // 全局任务也拒收时走有界退避，不能无限同步递归。
+      retryTicket(player, playerId, ticket, "refresh-busy", completion);
       return;
     }
     if (acquired == Acquire.FULL) {
@@ -508,18 +550,18 @@ final class ChunkReplayCoordinator<P, W, B> {
           completion.done(0L);
           return;
         }
-        if (!bridge.chunkLoaded(world, column)) {
-          releaseRefresh(key, false);
-          changeJournal.finish(ticket, false);
-          completion.done(0L);
-          return;
-        }
-        changeJournal.prepareWholeColumnRefresh(ticket);
         try {
+          if (!bridge.chunkLoaded(world, column)) {
+            releaseRefresh(key, false);
+            changeJournal.finish(ticket, false);
+            completion.done(0L);
+            return;
+          }
+          changeJournal.prepareWholeColumnRefresh(ticket);
           if (bridge.refresh(world, column)) {
             ticket.regionFailures = 0;
+            changeJournal.completeWholeColumnRefresh(ticket);
             releaseRefresh(key, true);
-            changeJournal.finish(ticket, false);
             completion.done(0L);
           } else {
             bridge.failed(column, "refresh-empty", null);
@@ -554,20 +596,18 @@ final class ChunkReplayCoordinator<P, W, B> {
     if (!valid(playerId, column)) {
       return;
     }
-    RetryKey key = new RetryKey(playerId, column);
-    Acquire acquired = acquireRefresh(key);
-    if (acquired == Acquire.DUPLICATE) {
-      refreshFollowUp.add(key);
-    } else if (acquired == Acquire.FULL) {
+    Refresh key = new Refresh(playerId, column);
+    Acquire acquired = acquireRefresh(key, true);
+    if (acquired == Acquire.FULL) {
       bridge.coverageGap(column, "evicted-column-capacity");
-    } else {
+    } else if (acquired == Acquire.ACQUIRED) {
       refreshEvicted(key, 0);
     }
   }
 
-  private void refreshEvicted(RetryKey key, int failures) {
-    UUID playerId = key.playerId();
-    ChunkChangeJournal.Column column = key.column();
+  private void refreshEvicted(Refresh key, int failures) {
+    UUID playerId = key.playerId;
+    ChunkChangeJournal.Column column = key.column;
     W world = bridge.world(playerId, column);
     if (world == null || !valid(playerId, column)) {
       releaseRefresh(key, false);
@@ -575,12 +615,13 @@ final class ChunkReplayCoordinator<P, W, B> {
     }
     try {
       regionWithTimeout(world, column, () -> {
-        if (!valid(playerId, column) || !bridge.chunkLoaded(world, column)) {
-          releaseRefresh(key, false);
-          return;
-        }
-        ChunkChangeJournal.Ticket current = changeJournal.prepareWholeColumnRefresh(playerId, column);
+        ChunkChangeJournal.Ticket current = null;
         try {
+          if (!valid(playerId, column) || !bridge.chunkLoaded(world, column)) {
+            releaseRefresh(key, false);
+            return;
+          }
+          current = changeJournal.prepareWholeColumnRefresh(playerId, column);
           if (bridge.refresh(world, column)) {
             changeJournal.completeEvictedRefresh(current);
             releaseRefresh(key, true);
@@ -602,30 +643,33 @@ final class ChunkReplayCoordinator<P, W, B> {
     }
   }
 
-  private void retryEvicted(RetryKey key, int failures) {
-    if (!valid(key.playerId(), key.column())) {
+  private void retryEvicted(Refresh key, int failures) {
+    if (!valid(key.playerId, key.column)) {
       releaseRefresh(key, false);
       return;
     }
     if (failures > MAX_REGION_ATTEMPTS) {
       releaseRefresh(key, false);
-      bridge.coverageGap(key.column(), "evicted-exhausted");
+      bridge.coverageGap(key.column, "evicted-exhausted");
       return;
     }
     try {
       // 等待期间仍占用本列名额。重试读取最新世界状态，已经覆盖等待中到达的旧包。
       if (bridge.scheduleGlobal(() -> {
-        refreshFollowUp.remove(key);
+        refreshColumns.computeIfPresent(key.playerId, (id, columns) -> {
+          key.lateWrite = false;
+          return columns;
+        });
         refreshEvicted(key, failures);
       }, backoff(failures))) {
         return;
       }
     } catch (RuntimeException ex) {
-      bridge.failed(key.column(), "evicted-retry", ex);
+      bridge.failed(key.column, "evicted-retry", ex);
     }
     releaseRefresh(key, false);
-    if (valid(key.playerId(), key.column())) {
-      bridge.coverageGap(key.column(), "evicted-retry-schedule");
+    if (valid(key.playerId, key.column)) {
+      bridge.coverageGap(key.column, "evicted-retry-schedule");
     }
   }
 }

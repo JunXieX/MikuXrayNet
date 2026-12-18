@@ -1,5 +1,6 @@
 package net.mikumc.mikuxraynet.occlusion;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
@@ -35,6 +36,45 @@ class OcclusionPayloadTest {
     assertEquals(-1, OcclusionPayload.sectionCount(new byte[] {1, 2, 3}), "长度不足必须判非法");
     assertEquals(-1, OcclusionPayload.sectionCount(new byte[] {-1, -1, -1, -1}),
         "段数为负必须判非法");
+  }
+
+  @Test
+  void unalignedBitmapWordsMatchExistingBigEndianWireFormat() {
+    for (int count = 2; count < 10; count++) {
+      // 独立构造旧格式。标签数变化覆盖首个 long 的八种对齐偏移。
+      byte[] bytes = new byte[4 + count + 2 * 512];
+      bytes[3] = (byte) count;
+      bytes[4] = 2;
+      bytes[4 + count - 1] = 2;
+      bytes[4 + count] = (byte) 0x80; // 第一段第 63 位
+      bytes[4 + count + 7] = 1;       // 第一段第 0 位
+      bytes[bytes.length - 8] = (byte) 0x80; // 末段第 4095 位
+      SectionOcclusion[] decoded = OcclusionPayload.decode(bytes);
+      assertNotNull(decoded);
+      assertEquals(count, decoded.length);
+      assertTrue(decoded[0].isOccludingLocal(15, 0, 3));
+      assertTrue(decoded[0].isOccludingLocal(0, 0, 0));
+      assertFalse(decoded[0].isOccludingLocal(15, 15, 15));
+      assertTrue(decoded[count - 1].isOccludingLocal(15, 15, 15));
+      assertArrayEquals(bytes, OcclusionPayload.encode(decoded));
+      Arrays.fill(bytes, (byte) 0);
+      assertTrue(decoded[0].isOccludingLocal(0, 0, 0), "解码后的位图不引用原始负载");
+    }
+  }
+
+  @Test
+  void twoByteSectionCountFitsExactlyAtTheLimit() {
+    byte[] full = new byte[4 + 256];
+    full[2] = 1;
+    Arrays.fill(full, 4, full.length, (byte) 1);
+    assertEquals(256, OcclusionPayload.sectionCount(full));
+    SectionOcclusion[] decoded = OcclusionPayload.decode(full);
+    assertNotNull(decoded);
+    assertSame(SolidOcclusion.INSTANCE, decoded[255]);
+    assertArrayEquals(full, OcclusionPayload.encode(decoded));
+    full[3] = 1;
+    assertEquals(-1, OcclusionPayload.sectionCount(full));
+    assertNull(OcclusionPayload.decode(full));
   }
 
   @Test
@@ -109,7 +149,7 @@ class OcclusionPayloadTest {
 
   @Test
   void largeBitmapColumnRoundTripsExactly() {
-    // 多个位图段（触发 word 复用缓冲的路径）：每段内容必须互不串扰
+    // 多个位图段各自持有独立数组，内容必须互不串扰。
     SectionOcclusion[] column = new SectionOcclusion[24];
     // 未使用的段用「已知全不遮挡」（有数据）而不是 null（缺数据）：null 段现在会被编码拒绝，
     // 因为把它读回成 EMPTY 会让显形侧把整段判成不遮挡（隔墙透视）。

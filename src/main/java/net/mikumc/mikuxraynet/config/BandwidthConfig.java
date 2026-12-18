@@ -167,6 +167,9 @@ public final class BandwidthConfig {
    * @param whitelist        这些实体类型即使零位移也照常下发（如盔甲架、展示框）。
    */
   public record EntityPackets(boolean enabled, boolean skipZeroMovement, Set<String> whitelist) {
+    public EntityPackets {
+      whitelist = Set.copyOf(whitelist);
+    }
   }
 
   /**

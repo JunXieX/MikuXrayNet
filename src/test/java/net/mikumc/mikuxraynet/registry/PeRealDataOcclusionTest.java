@@ -177,6 +177,37 @@ class PeRealDataOcclusionTest {
     }
   }
 
+  @Test
+  void blockIndexCoversEveryMappedIdExactlyOnceInOrder() {
+    BitSet seen = new BitSet();
+    for (int first = 0; first < REAL_STATE_COUNT; first++) {
+      if (seen.get(first)) {
+        continue;
+      }
+      WrappedBlockState state = WrappedBlockState.getByGlobalId(version, first, false);
+      assertNotNull(state);
+      String name = state.getType().getName();
+      int[] ids = registry.allStateIds(name);
+      assertTrue(ids.length > 0, name);
+      assertEquals(first, ids[0], name);
+      int previous = -1;
+      for (int id : ids) {
+        assertTrue(id > previous, name);
+        assertFalse(seen.get(id), name);
+        WrappedBlockState mapped = WrappedBlockState.getByGlobalId(version, id, false);
+        assertNotNull(mapped);
+        assertEquals(id, mapped.getGlobalId());
+        assertEquals(name, mapped.getType().getName());
+        seen.set(id);
+        previous = id;
+      }
+      ids[0] = -1;
+      assertEquals(first, registry.allStateIds(name)[0], "调用者不可修改已发布的状态索引");
+    }
+    assertEquals(REAL_STATE_COUNT, seen.cardinality());
+    assertEquals(REAL_STATE_COUNT, seen.length());
+  }
+
   /**
    * <b>核心验收点</b>：同一批状态 id 在位图口径与视觉规则口径下结论一致（真值用可注入桩）。
    *

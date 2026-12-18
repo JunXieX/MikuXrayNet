@@ -373,4 +373,17 @@ class BlockChangeBatchTest {
     assertEquals(expected, actual, "旧对象已封存：新窗口的并发写入不得改变它的簇结构");
     assertTrue(sealed.isEmpty(), "聚簇完成后旧对象必须清空");
   }
+
+  @Test
+  void singleUpdateDrainIsIndependentOfTheNextWindow() {
+    var batch = new BlockChangeBatch<Integer>(1);
+    var first = new Update<>(-1, 64, 8, 42);
+    assertTrue(batch.add(first));
+    var drained = batch.drainClusters(4);
+    assertTrue(batch.isEmpty());
+    assertTrue(batch.add(0, 65, 8, 43));
+    assertEquals(List.of(List.of(first)), drained);
+    drained.get(0).clear();
+    assertEquals(1, batch.size());
+  }
 }

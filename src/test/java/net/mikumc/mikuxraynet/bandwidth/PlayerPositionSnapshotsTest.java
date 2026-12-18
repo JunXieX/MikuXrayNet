@@ -353,4 +353,26 @@ class PlayerPositionSnapshotsTest {
     snapshots.invalidate(next);
     assertNull(snapshots.get(player));
   }
+
+  @Test
+  void freshHeartbeatCannotValidateAnOlderPositionOrConnection() {
+    long[] now = {0L};
+    PlayerPositionSnapshots snapshots = new PlayerPositionSnapshots(() -> now[0]);
+    UUID player = UUID.randomUUID();
+    var first = snapshots.beginSession(player);
+    snapshots.refresh(first, "world", 10.0D, 64.0D, 1.0D);
+    var before = first.position();
+    assertFalse(snapshots.isStale(first, before), "nanoTime 的零点也可作为有效心跳");
+    now[0] += PlayerPositionSnapshots.STALE_NANOS + 1L;
+    snapshots.refresh(first, "world", 30.0D, 64.0D, 1.0D);
+    assertTrue(snapshots.isStale(first, before), "新坐标的心跳不能刷新已读出的旧位置");
+    assertFalse(snapshots.isStale(first, first.position()));
+    var next = snapshots.beginSession(player);
+    snapshots.refresh(next, "world", 30.0D, 64.0D, 1.0D);
+    assertTrue(snapshots.isStale(first, first.position()), "重连必须作废整条旧会话");
+    assertTrue(snapshots.isStale(next, first.position()), "同值但属于上一连接的位置也必须失效");
+    assertFalse(snapshots.isStale(next, next.position()));
+    snapshots.invalidate(next);
+    assertTrue(snapshots.isStale(next, null));
+  }
 }

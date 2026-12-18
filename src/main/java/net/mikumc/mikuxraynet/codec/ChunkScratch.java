@@ -3,6 +3,7 @@ package net.mikumc.mikuxraynet.codec;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.BitSet;
 
 /**
  * 按线程复用的区块编解码 scratch：缓存一次「解码 + 重编码」中需要反复新建的大数组，供同线程的下一个区块复用。
@@ -82,6 +83,16 @@ public final class ChunkScratch {
   private int longCursor;
 
   private byte[] outputArray;
+  private BitSet directStates;
+
+  BitSet resetDirectStates() {
+    if (directStates == null) {
+      directStates = new BitSet();
+    } else {
+      directStates.clear();
+    }
+    return directStates;
+  }
 
   private boolean inUse;
 

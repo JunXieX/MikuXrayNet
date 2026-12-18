@@ -752,4 +752,77 @@ class DiskCacheStoreTest {
       store.close();
     }
   }
+
+  @Test
+  void anotherStoresWorkerCannotRunReadsInline(@TempDir Path dir) throws Exception {
+    var config = config(8, 600, 600);
+    try (DiskCacheStore first = store(dir.resolve("a"), config);
+         DiskCacheStore second = new DiskCacheStore(dir.resolve("b"), config, LOGGER, 30L, 10_000L)) {
+      second.put(WORLD, 0, 0, 1, payload(128));
+      second.flush();
+      CountDownLatch release = new CountDownLatch(1);
+      var blocker = diskThreadExecutor(second).submit(() -> {
+        release.await();
+        return null;
+      });
+      try {
+        var read = diskThreadExecutor(first).submit(() -> second.get(WORLD, 0, 0, 1));
+        assertNull(read.get(5, TimeUnit.SECONDS), "不同实例的磁盘线程必须排队并遵守读超时");
+        assertEquals(1L, second.stats().errors.sum());
+        assertEquals(0, pendingOps(second));
+      } finally {
+        release.countDown();
+        blocker.get(5, TimeUnit.SECONDS);
+      }
+    }
+  }
+
+  @Test
+  void fullStoreOverwritesExistingSlotButSkipsEncodingNewOnes(@TempDir Path dir) {
+    var limit = config(1, 600, 600);
+    byte[] replacement = payload(256);
+    try (var cache = store(dir, limit)) {
+      cache.put(WORLD, -1, -1, 1, payload(128));
+      cache.flush();
+      var calls = new java.util.concurrent.atomic.AtomicInteger();
+      cache.put(WORLD, -1, -1, 2, replacement.length, () -> {
+        calls.incrementAndGet();
+        return replacement;
+      });
+      cache.put(WORLD, -2, -1, 2, 128, () -> {
+        calls.incrementAndGet();
+        return payload(128);
+      });
+      assertArrayEquals(replacement, cache.get(WORLD, -1, -1, 2));
+      assertEquals(1, calls.get());
+      assertEquals(1, cache.entries());
+      assertEquals(1L, cache.stats().rejectedByCapacity.sum());
+      assertNull(cache.get(WORLD, -2, -1, 2));
+    }
+    try (var reopened = store(dir, limit)) {
+      assertArrayEquals(replacement, reopened.get(WORLD, -1, -1, 2));
+    }
+  }
+
+  @Test
+  void firstWriteAfterRestartCanReplaceAtLimitAndReclaimedSlotIsReusable(@TempDir Path dir) {
+    var limit = config(1, 600, 600);
+    try (var writer = store(dir, limit)) {
+      writer.put(WORLD, 31, 31, 1, payload(128));
+      writer.flush();
+    }
+    try (var cache = store(dir, limit)) {
+      cache.put(WORLD, 31, 31, 2, payload(256));
+      assertArrayEquals(payload(256), cache.get(WORLD, 31, 31, 2));
+      assertEquals(1, cache.entries());
+      assertNull(cache.get(WORLD, 31, 31, 3));
+      assertEquals(0, cache.entries());
+      cache.put(WORLD, 0, 0, 3, payload(64));
+      assertArrayEquals(payload(64), cache.get(WORLD, 0, 0, 3));
+      cache.put(WORLD, 31, 31, 3, payload(512));
+      cache.flush();
+      assertEquals(1L, cache.stats().rejectedByCapacity.sum());
+      assertEquals(1, cache.entries());
+    }
+  }
 }

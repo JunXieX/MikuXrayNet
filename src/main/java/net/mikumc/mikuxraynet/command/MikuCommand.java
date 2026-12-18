@@ -91,8 +91,6 @@ public final class MikuCommand {
 
   private final MikuXrayNet plugin;
   private final Diagnostics diagnostics;
-  /** dump 会话闸门：两次采样并行会互相拖慢，而且各自写盘（同一时刻只允许一个会话）。 */
-  private final AtomicBoolean dumpSampling = new AtomicBoolean();
   /**
    * 当前在途会话（{@code null} = 没有）。
    *
@@ -235,12 +233,11 @@ public final class MikuCommand {
           + " 秒采样并请求 Spark；local = " + LOCAL_WINDOW_SECONDS + " 秒、仅本地、不上传）");
       return;
     }
-    if (!dumpSampling.compareAndSet(false, true)) {
+    DumpSession session = new DumpSession(sender, mode);
+    if (!activeDump.compareAndSet(null, session)) {
       message(sender, "已有一次诊断采样在进行，请等它完成（最长约 " + SPARK_MAX_WAIT_SECONDS + " 秒）");
       return;
     }
-    DumpSession session = new DumpSession(sender, mode);
-    activeDump.set(session);
     try {
       session.begin();
     } catch (Throwable throwable) {
@@ -334,6 +331,32 @@ public final class MikuCommand {
     }
   }
 
+  /** 未到达用 null 表示，发布结果本身就表示该路完成。 */
+  static final class DumpResults {
+    private final AtomicReference<Diagnostics.DumpWindow> window = new AtomicReference<>();
+    private final AtomicReference<String> spark = new AtomicReference<>();
+
+    boolean publishWindow(Diagnostics.DumpWindow result) {
+      return window.compareAndSet(null, java.util.Objects.requireNonNull(result));
+    }
+
+    boolean publishSpark(String section) {
+      return spark.compareAndSet(null, section == null ? "" : section);
+    }
+
+    boolean ready() {
+      return window.get() != null && spark.get() != null;
+    }
+
+    Diagnostics.DumpWindow window() {
+      return window.get();
+    }
+
+    String spark() {
+      return spark.get();
+    }
+  }
+
   /**
    * 一次转储会话：数值采样、Spark 性能记录、写盘、回显与闸门释放全部收敛到同一个对象上。
    *
@@ -355,26 +378,15 @@ public final class MikuCommand {
     private final List<Diagnostics.Sample> samples = new ArrayList<>();
     /** 只写一次文件、只回显一次（Spark 结果与数值窗口任一先到都会触发汇合）。 */
     private final AtomicBoolean finished = new AtomicBoolean();
-    /** Spark 结果是否已落定（完成 / 超时 / 本次根本没请求）。 */
-    private final AtomicBoolean sparkSettled = new AtomicBoolean();
-    /** 数值窗口是否已结束。 */
-    private final AtomicBoolean numericDone = new AtomicBoolean();
+    private final DumpResults results = new DumpResults();
     /** 会话是否已被作废（停用 / 热重载 / 断线 / 启动失败）。 */
     private final AtomicBoolean cancelled = new AtomicBoolean();
     /** 闸门与后台资源是否已释放（保证只放一次）。 */
     private final AtomicBoolean released = new AtomicBoolean();
-    /** Spark 采样是否已 close（幂等）。 */
-    private final AtomicBoolean captureClosed = new AtomicBoolean();
-
+    private final AtomicReference<SparkDumpCapture> capture = new AtomicReference<>();
     private volatile ScheduledTask samplingTask;
     private volatile ScheduledTask sparkTimeoutTask;
-    private volatile SparkDumpCapture capture;
-    /** 首个采样点时刻：窗口时长按「首末样本」计算，与旧实现逐字一致。 */
-    private volatile long firstSampleNanos;
-    private volatile long elapsedNanos;
-    private volatile String runtimeSection = "";
-    private volatile String sparkSection = "";
-    private volatile List<Diagnostics.Sample> finalSamples = List.of();
+    private long firstSampleNanos;
     /**
      * 当前数值窗口（纳秒）。
      *
@@ -401,12 +413,11 @@ public final class MikuCommand {
       windowNanos = TimeUnit.SECONDS.toNanos(sparkPresent ? SPARK_WINDOW_SECONDS : LOCAL_WINDOW_SECONDS);
       if (!sparkPresent) {
         // 没有 Spark / 明确 local：一开始就「落定」，汇合条件只剩数值窗口
-        sparkSettled.set(true);
-        sparkSection = mode == DumpMode.LOCAL
+        results.publishSpark(mode == DumpMode.LOCAL
             ? Diagnostics.sparkSectionNotRequested(
                 "dump local 只做本地采样，不请求 Spark、不上传任何内容")
             : Diagnostics.sparkSectionNotRequested(
-                "未检测到 Spark 插件，本次只做 " + LOCAL_WINDOW_SECONDS + " 秒本地采样");
+                "未检测到 Spark 插件，本次只做 " + LOCAL_WINDOW_SECONDS + " 秒本地采样"));
       }
       announce(sparkPresent);
       try {
@@ -457,7 +468,7 @@ public final class MikuCommand {
     private void startSpark() {
       try {
         SparkDumpCapture created = new SparkDumpCapture(plugin);
-        capture = created;
+        capture.set(created);
         if (cancelled.get()) {
           // 建好就已被作废（停用/重载恰好插在中间）：立刻关掉，不留后台资源
           closeCapture();
@@ -490,14 +501,12 @@ public final class MikuCommand {
      * 不再回显——否则会出现「文件里一个链接、聊天里另一个链接」，或者把作废会话的链接回给新会话。
      */
     private void settleSpark(String section) {
-      if (cancelled.get() || !sparkSettled.compareAndSet(false, true)) {
-        // 已作废或已落定：只收尾，不再参与汇合
+      if (cancelled.get() || !results.publishSpark(section)) {
         closeCapture();
         return;
       }
-      sparkSection = section == null ? "" : section;
       closeCapture();
-      shortenWindowIfSparkNeverStarted(sparkSection);
+      shortenWindowIfSparkNeverStarted(results.spark());
       maybeFinish();
     }
 
@@ -549,6 +558,9 @@ public final class MikuCommand {
             abort("采样失败：" + describeDumpFailure(throwable), true);
           }
         }, 1L, 10L);
+        if (cancelled.get()) {
+          cancelTask(samplingTask);
+        }
       } catch (Throwable throwable) {
         plugin.getLogger().log(Level.WARNING, "提交诊断采样任务失败", throwable);
         abort("调度器不可用", true);
@@ -562,19 +574,21 @@ public final class MikuCommand {
      * 线程，异步线程读到的是「读取失败」。
      */
     private void finishNumeric(long elapsed) {
-      if (!numericDone.compareAndSet(false, true)) {
+      if (cancelled.get()) {
         return;
       }
-      elapsedNanos = elapsed;
       String collected;
       try {
         collected = diagnostics.runtimeSection();
       } catch (Throwable throwable) {
         collected = "\n---- 运行环境 ----\n（采集失败：" + describeDumpFailure(throwable) + "）\n";
       }
-      runtimeSection = collected;
-      finalSamples = List.copyOf(samples);
-      if (!sparkSettled.get()) {
+      var window = new Diagnostics.DumpWindow(diagnostics.snapshot(), samples,
+          TimeUnit.NANOSECONDS.toMillis(elapsed), collected);
+      if (!results.publishWindow(window) || cancelled.get()) {
+        return;
+      }
+      if (results.spark() == null) {
         scheduleSparkTimeout();
       }
       maybeFinish();
@@ -594,6 +608,9 @@ public final class MikuCommand {
       try {
         sparkTimeoutTask = plugin.getServer().getAsyncScheduler()
             .runDelayed(plugin, scheduled -> onSparkTimeout(), remainingMillis, TimeUnit.MILLISECONDS);
+        if (results.spark() != null || cancelled.get()) {
+          cancelTask(sparkTimeoutTask);
+        }
       } catch (Throwable throwable) {
         plugin.getLogger().log(Level.FINE, "登记 Spark 超时兜底失败（直接按超时处理）", throwable);
         onSparkTimeout();
@@ -601,7 +618,7 @@ public final class MikuCommand {
     }
 
     private void onSparkTimeout() {
-      if (sparkSettled.get() || cancelled.get()) {
+      if (results.spark() != null || cancelled.get()) {
         return;
       }
       plugin.getLogger().info("Spark 性能记录未在 " + SPARK_MAX_WAIT_SECONDS
@@ -611,7 +628,7 @@ public final class MikuCommand {
 
     /** 汇合：数值窗口结束且 Spark 已落定后才写盘（只写一次）。 */
     private void maybeFinish() {
-      if (cancelled.get() || !numericDone.get() || !sparkSettled.get()) {
+      if (cancelled.get() || !results.ready()) {
         return;
       }
       if (!finished.compareAndSet(false, true)) {
@@ -626,11 +643,10 @@ public final class MikuCommand {
      * <p>投递失败（停用瞬间 / 调度器不可用）也必须放闸门，否则一次失败就能把这个功能永久卡死。
      */
     private void writeOnce() {
-      long durationMillis = TimeUnit.NANOSECONDS.toMillis(elapsedNanos);
+      Diagnostics.DumpWindow window = results.window();
+      long durationMillis = window.durationMillis();
       boolean reloadDuring = plugin.lastReloadAt() > reloadAtStart;
-      List<Diagnostics.Sample> snapshot = finalSamples;
-      String spark = sparkSection;
-      String runtime = runtimeSection;
+      String spark = results.spark();
       try {
         plugin.getServer().getAsyncScheduler().runNow(plugin, scheduled -> {
           // 双重身份校验：① 会话已被作废（停用/重载/断线）② 已不是当前会话（不该有第二个，但一旦有，
@@ -641,7 +657,7 @@ public final class MikuCommand {
           }
           List<String> reply = new ArrayList<>(2);
           try {
-            File file = diagnostics.writeDump(snapshot, durationMillis, reloadDuring, spark, runtime);
+            File file = diagnostics.writeDump(window, reloadDuring, spark);
             reply.add("诊断转储已写入：" + file.getAbsolutePath()
                 + "（采样 " + (durationMillis / 1000.0D) + " 秒）");
             reply.addAll(sparkReplyLines(spark));
@@ -660,21 +676,15 @@ public final class MikuCommand {
       }
     }
 
-    /**
-     * 释放闸门与后台资源（幂等，返回「本次是否真的释放了」）。
-     *
-     * <p>顺序是纪律：先摘会话归属，再放闸门——反过来的话，新的会话可能在本会话还没摘干净时拿到闸门，
-     * 随后被这里 {@code dumpSampling.set(false)} 顺手放开，于是出现两个在途会话。
-     */
+    /** 先释放本会话的资源，再允许新的请求取得采样权。 */
     private boolean releaseOnce() {
       if (!released.compareAndSet(false, true)) {
         return false;
       }
-      activeDump.compareAndSet(this, null);
       cancelTask(samplingTask);
       cancelTask(sparkTimeoutTask);
       closeCapture();
-      dumpSampling.set(false);
+      activeDump.compareAndSet(this, null);
       return true;
     }
 
@@ -707,11 +717,7 @@ public final class MikuCommand {
 
     /** 关闭 Spark 采样（幂等）：只关自己创建的那一个，不触碰任何其它采样。 */
     private void closeCapture() {
-      if (!captureClosed.compareAndSet(false, true)) {
-        return;
-      }
-      SparkDumpCapture closing = capture;
-      capture = null;
+      SparkDumpCapture closing = capture.getAndSet(null);
       if (closing == null) {
         return;
       }

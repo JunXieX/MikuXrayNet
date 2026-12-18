@@ -59,10 +59,6 @@ public class Chunk implements AutoCloseable {
       this.inputBuffer = input;
       this.sections = new ChunkSectionHolder[sectionsPresent.length];
 
-      // 输出缓冲区复用 scratch 的字节数组：容量不足时在 finalizeOutput 里扩容重写
-      this.outputBuffer = Unpooled.wrappedBuffer(this.scratch.outputArray(Math.max(1, data.length)));
-      this.outputBuffer.clear();
-
       for (int sectionIndex = 0; sectionIndex < this.sections.length; sectionIndex++) {
         if (sectionsPresent[sectionIndex]) {
           this.sections[sectionIndex] = new ChunkSectionHolder();
@@ -140,6 +136,14 @@ public class Chunk implements AutoCloseable {
   }
 
   public byte[] finalizeOutput() {
+    if (closed) {
+      throw new IllegalStateException("区块已经关闭");
+    }
+    // 仅扫描、无改动的区块不需要输出缓冲。上次刚好写满并移交的数组也不能再次借用。
+    if (outputBuffer == null) {
+      int size = Math.max(1, inputBuffer.capacity());
+      outputBuffer = Unpooled.wrappedBuffer(scratch.outputArray(size));
+    }
     for (;;) {
       ByteBuf out = this.outputBuffer;
       out.clear();
@@ -148,18 +152,9 @@ public class Chunk implements AutoCloseable {
         byte[] array = out.array();
         int readable = out.readableBytes();
         if (out.arrayOffset() == 0 && readable == array.length) {
-          // 缓冲区恰好写满（无偏移）：把底层数组零拷贝移交给调用方，省掉 worker 热路径上约 50KB 的整块复制。
-          // 别名安全前提：返回的数组会被内存缓存 / 磁盘 / NMS 字段长期持有，必须由调用方独占，因此这里
-          // 让 scratch 与 outputBuffer 双双放弃对它的引用——scratch 下次另分配（detachOutput），本对象
-          // 再 finalizeOutput 也会写进新缓冲，绝不会就地改写已移交的数组；数组长度恰为 readable，长度精确。
-          this.scratch.detachOutput();
-          ByteBuf previousOut = out;
-          this.outputBuffer = Unpooled.wrappedBuffer(
-              this.scratch.outputArray(Math.max(1, array.length)));
-          this.outputBuffer.clear();
-          // 交出数组后旧包装已无引用价值：立即释放，避免「替换即释放」的记账约定被破坏
-          // （当前是 Unpooled 堆包装、不涉及池化内存，但一旦将来换成池化/直接缓冲，漏放就是真泄漏）。
-          releaseQuietly(previousOut);
+          scratch.detachOutput();
+          outputBuffer = null;
+          releaseQuietly(out);
           return array;
         }
         // 未写满（复用数组偏大）：必须复制出长度精确的独立数组，不能把偏大的复用数组交出去
@@ -225,9 +220,10 @@ public class Chunk implements AutoCloseable {
     }
     this.closed = true;
 
-    this.inputBuffer.release();
-    this.outputBuffer.release();
-    this.scratch.recycle();
+    releaseQuietly(inputBuffer);
+    releaseQuietly(outputBuffer);
+    outputBuffer = null;
+    scratch.recycle();
   }
 
   private void skipBiomePalettedContainer() {

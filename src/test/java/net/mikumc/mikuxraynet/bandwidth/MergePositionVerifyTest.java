@@ -83,4 +83,19 @@ class MergePositionVerifyTest {
     intended.set(intended.size() - 1, intended.get(0));
     assertFalse(BlockChangeMerger.verifyPositions(written, intended));
   }
+
+  @Test
+  void rejectsNonCanonicalAndDuplicateCoordinatesAboveTheOldLimit() {
+    List<Update<WrappedBlockData>> intended = new ArrayList<>();
+    for (int i = 0; i < 513; i++) {
+      intended.add(update(i & 15, (i >> 4) & 15, i >> 8));
+    }
+    short[] written = packed(intended);
+    assertTrue(BlockChangeMerger.verifyPositions(written, intended));
+    written[512] |= 0x1000;
+    assertFalse(BlockChangeMerger.verifyPositions(written, intended), "段内坐标只有低 12 位有效");
+    written[512] = written[0];
+    intended.set(512, intended.get(0));
+    assertFalse(BlockChangeMerger.verifyPositions(written, intended));
+  }
 }

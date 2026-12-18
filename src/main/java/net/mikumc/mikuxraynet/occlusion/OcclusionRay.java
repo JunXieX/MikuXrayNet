@@ -17,8 +17,7 @@ package net.mikumc.mikuxraynet.occlusion;
  * （返回 {@code null}）按「该处不遮挡」处理，与「整段全不遮挡」等价；显形侧由调用方包成
  * 「缺数据 = 遮挡」的严格视图（见 {@code BitmapVisibility#strictSection}）。
  *
- * <p><b>线程与分配</b>：内部游标为实例字段，因此<b>实例不可跨线程共享</b>；请按工作线程各持一份
- * 复用（热路径零分配）。{@link #lineOfSight} 是测试/低频调用用的便捷入口，每次都会新建实例。
+ * <p>游标和段缓存均为方法局部变量。可复用同一实例，不保留上轮查询的仓库或视图。
  */
 public final class OcclusionRay {
 
@@ -27,15 +26,6 @@ public final class OcclusionRay {
   public interface Lookup {
     SectionOcclusion section(int chunkX, int sectionY, int chunkZ);
   }
-
-  private Lookup lookup;
-  /** 当前缓存的 section 坐标与其视图（{@code resolved} 为 false 表示尚未查询）。 */
-  private int viewChunkX;
-  private int viewSectionY;
-  private int viewChunkZ;
-  private boolean viewResolved;
-  private SectionOcclusion view;
-  private int occluded;
 
   /**
    * 判定从起点到终点是否通畅（能看到）。
@@ -66,11 +56,6 @@ public final class OcclusionRay {
       return true;
     }
 
-    this.lookup = lookup;
-    this.view = null;
-    this.viewResolved = false;
-    this.occluded = 0;
-
     double dirX = dx / length;
     double dirY = dy / length;
     double dirZ = dz / length;
@@ -85,9 +70,10 @@ public final class OcclusionRay {
       return true;
     }
 
-    int stepX = dirX > 0 ? 1 : (dirX < 0 ? -1 : 0);
-    int stepY = dirY > 0 ? 1 : (dirY < 0 ? -1 : 0);
-    int stepZ = dirZ > 0 ? 1 : (dirZ < 0 ? -1 : 0);
+    // 终点恰好在负向格界时，该轴可能不需要跨格。只沿未抵达终点格的轴推进。
+    int stepX = Integer.compare(endBlockX, x);
+    int stepY = Integer.compare(endBlockY, y);
+    int stepZ = Integer.compare(endBlockZ, z);
     double tDeltaX = stepX == 0 ? Double.POSITIVE_INFINITY : Math.abs(1.0D / dirX);
     double tDeltaY = stepY == 0 ? Double.POSITIVE_INFINITY : Math.abs(1.0D / dirY);
     double tDeltaZ = stepZ == 0 ? Double.POSITIVE_INFINITY : Math.abs(1.0D / dirZ);
@@ -98,23 +84,34 @@ public final class OcclusionRay {
     double tMaxZ = stepZ == 0 ? Double.POSITIVE_INFINITY
         : boundaryDistance(startZ, z, stepZ) / Math.abs(dirZ);
 
-    // 上界：三个轴各自要跨越的格数之和再加少量余量；正常情况下循环会先到达终点格。
-    int guard = Math.abs(endBlockX - x) + Math.abs(endBlockY - y) + Math.abs(endBlockZ - z) + 3;
-    while (guard-- > 0) {
+    // 每次仅跨一个格界。最后一步进入目标格，无须查询。并列时保持原有 X、Y、Z 顺序。
+    long remaining = Math.abs((long) endBlockX - x) + Math.abs((long) endBlockY - y)
+        + Math.abs((long) endBlockZ - z);
+    int viewChunkX = Integer.MIN_VALUE; // 方块坐标右移 4 位后不可能等于该值
+    int viewSectionY = 0;
+    int viewChunkZ = 0;
+    SectionOcclusion section = null;
+    int occluded = 0;
+    while (--remaining > 0) {
       if (tMaxX <= tMaxY && tMaxX <= tMaxZ) {
         x += stepX;
-        tMaxX += tDeltaX;
+        tMaxX = x == endBlockX ? Double.POSITIVE_INFINITY : tMaxX + tDeltaX;
       } else if (tMaxY <= tMaxZ) {
         y += stepY;
-        tMaxY += tDeltaY;
+        tMaxY = y == endBlockY ? Double.POSITIVE_INFINITY : tMaxY + tDeltaY;
       } else {
         z += stepZ;
-        tMaxZ += tDeltaZ;
+        tMaxZ = z == endBlockZ ? Double.POSITIVE_INFINITY : tMaxZ + tDeltaZ;
       }
-      if (x == endBlockX && y == endBlockY && z == endBlockZ) {
-        break;
+      int chunkX = x >> 4;
+      int sectionY = y >> 4;
+      int chunkZ = z >> 4;
+      if (chunkX != viewChunkX || sectionY != viewSectionY || chunkZ != viewChunkZ) {
+        viewChunkX = chunkX;
+        viewSectionY = sectionY;
+        viewChunkZ = chunkZ;
+        section = lookup == null ? null : lookup.section(chunkX, sectionY, chunkZ);
       }
-      SectionOcclusion section = sectionAt(x, y, z);
       if (section != null && section.isOccluding(x, y, z)) {
         occluded++;
         if (occluded > maxOccluding) {
@@ -133,22 +130,7 @@ public final class OcclusionRay {
         maxOccluding, alwaysVisibleRadiusSquared, maxRadiusSquared);
   }
 
-  /** 当前方块所在 section 的视图（按 section 坐标缓存，避免逐格调用 {@link Lookup}）。 */
-  private SectionOcclusion sectionAt(int blockX, int blockY, int blockZ) {
-    int chunkX = blockX >> 4;
-    int sectionY = blockY >> 4;
-    int chunkZ = blockZ >> 4;
-    if (!viewResolved || chunkX != viewChunkX || sectionY != viewSectionY || chunkZ != viewChunkZ) {
-      viewChunkX = chunkX;
-      viewSectionY = sectionY;
-      viewChunkZ = chunkZ;
-      viewResolved = true;
-      view = lookup == null ? null : lookup.section(chunkX, sectionY, chunkZ);
-    }
-    return view;
-  }
-
-  /** 从 {@code start} 沿 {@code step} 方向到所在格边界的距离（0 < 结果 ≤ 1）。 */
+  /** 从起点沿步进方向到所在格边界的距离，负向从整数格界起步时可能为 0。 */
   private static double boundaryDistance(double start, int cell, int step) {
     return step > 0 ? (cell + 1.0D - start) : (start - cell);
   }

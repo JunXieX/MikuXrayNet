@@ -1,6 +1,8 @@
 package net.mikumc.mikuxraynet.occlusion;
 
-import java.nio.ByteBuffer;
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.VarHandle;
+import java.nio.ByteOrder;
 
 /**
  * 区块整列遮挡数据的紧凑编码：把各 section 的遮挡数据（三态）编成一段字节，随改写结果一起进入
@@ -30,6 +32,12 @@ public final class OcclusionPayload {
   private static final byte TAG_SOLID = 1;
   private static final byte TAG_BITMAP = 2;
 
+  // 下标均为字节偏移，普通 get/set 支持标签区之后未对齐的 long。
+  private static final VarHandle HEADER =
+      MethodHandles.byteArrayViewVarHandle(int[].class, ByteOrder.BIG_ENDIAN);
+  private static final VarHandle WORD =
+      MethodHandles.byteArrayViewVarHandle(long[].class, ByteOrder.BIG_ENDIAN);
+
   private static final int HEADER_BYTES = Integer.BYTES;
   private static final int BITMAP_BYTES = BitmapOcclusion.WORD_COUNT * Long.BYTES;
 
@@ -42,30 +50,24 @@ public final class OcclusionPayload {
   /**
    * 编码整列遮挡数据。
    *
-   * @param column 下标即 section 偏移；元素 {@code null} 表示该段全不遮挡
+   * @param column 编码期间由当前线程独占，下标为段偏移。未知段不能写入三态格式。
    * @return 编码后的字节（长度 = {@link #encodedLength}）
    * @throws IllegalArgumentException 段数超出 {@link #MAX_SECTIONS}（解码侧同样拒绝，编出的负载不可解）
    */
   public static byte[] encode(SectionOcclusion[] column) {
-    checkColumnLength(column);
-    int bitmapCount = 0;
-    for (SectionOcclusion section : column) {
-      if (tagOf(section) == TAG_BITMAP) {
-        bitmapCount++;
-      }
-    }
-    byte[] out = new byte[HEADER_BYTES + column.length + bitmapCount * BITMAP_BYTES];
-    ByteBuffer buffer = ByteBuffer.wrap(out);
-    buffer.putInt(column.length);
-    for (SectionOcclusion section : column) {
-      buffer.put(tagOf(section));
-    }
-    for (SectionOcclusion section : column) {
-      if (tagOf(section) != TAG_BITMAP) {
+    byte[] out = new byte[encodedLength(column)];
+    HEADER.set(out, 0, column.length);
+    int offset = HEADER_BYTES + column.length;
+    for (int i = 0; i < column.length; i++) {
+      SectionOcclusion section = column[i];
+      byte tag = tagOf(section);
+      out[HEADER_BYTES + i] = tag;
+      if (tag != TAG_BITMAP) {
         continue;
       }
       for (long word : ((BitmapOcclusion) section).rawWords()) {
-        buffer.putLong(word);
+        WORD.set(out, offset, word);
+        offset += Long.BYTES;
       }
     }
     return out;
@@ -73,12 +75,6 @@ public final class OcclusionPayload {
 
   /**
    * {@link #encode} 的输出长度（纯计算，不分配输出数组）。
-   *
-   * <p>当前无生产调用者：打包成磁盘负载时上层用的是 {@code cache.DiskPayload#encodedLength}
-   * （它要连同被伪装坐标与区块字节一起算）。
-   *
-   * @implNote 保留原因：{@code OcclusionPayloadTest} 用它断言「{@code encode} 的实际字节数等于预测长度」
-   *     这一格式契约——删掉它会把该断言削弱成「只比长度不自证」。生产路径不需要它，故不纳入任何热路径。
    */
   public static int encodedLength(SectionOcclusion[] column) {
     checkColumnLength(column);
@@ -138,7 +134,7 @@ public final class OcclusionPayload {
     if (blob == null || blob.length < HEADER_BYTES) {
       return -1;
     }
-    int count = ByteBuffer.wrap(blob).getInt();
+    int count = (int) HEADER.get(blob, 0);
     return count < 0 || count > MAX_SECTIONS ? -1 : count;
   }
 
@@ -149,19 +145,14 @@ public final class OcclusionPayload {
    */
   public static SectionOcclusion[] decode(byte[] blob) {
     try {
-      if (blob == null || blob.length < HEADER_BYTES) {
+      int count = sectionCount(blob);
+      if (count < 0 || blob.length < HEADER_BYTES + count) {
         return null;
       }
-      ByteBuffer buffer = ByteBuffer.wrap(blob);
-      int count = buffer.getInt();
-      if (count < 0 || count > MAX_SECTIONS || blob.length < HEADER_BYTES + count) {
-        return null;
-      }
-      byte[] tags = new byte[count];
-      buffer.get(tags);
-
+      int offset = HEADER_BYTES + count;
       int bitmapCount = 0;
-      for (byte tag : tags) {
+      for (int i = 0; i < count; i++) {
+        byte tag = blob[HEADER_BYTES + i];
         if (tag == TAG_BITMAP) {
           bitmapCount++;
         } else if (tag != TAG_EMPTY && tag != TAG_SOLID) {
@@ -169,24 +160,25 @@ public final class OcclusionPayload {
         }
       }
       // 长度必须精确匹配：多出的字节说明负载损坏或版本不符，一律拒绝（宁可拿不到，不可拿错）
-      if (buffer.remaining() != bitmapCount * BITMAP_BYTES) {
+      if (blob.length - offset != bitmapCount * BITMAP_BYTES) {
         return null;
       }
 
       SectionOcclusion[] column = new SectionOcclusion[count];
-      long[] words = new long[BitmapOcclusion.WORD_COUNT];
       for (int i = 0; i < count; i++) {
-        byte tag = tags[i];
+        byte tag = blob[HEADER_BYTES + i];
         if (tag == TAG_EMPTY) {
           column[i] = EmptyOcclusion.INSTANCE;
         } else if (tag == TAG_SOLID) {
           column[i] = SolidOcclusion.INSTANCE;
         } else {
+          // 直接填充本段最终持有的数组，空段和实心段均不分配位数组。
+          long[] words = new long[BitmapOcclusion.WORD_COUNT];
           for (int w = 0; w < words.length; w++) {
-            words[w] = buffer.getLong();
+            words[w] = (long) WORD.get(blob, offset);
+            offset += Long.BYTES;
           }
-          // 复制而不是接管：words 是逐段复用的解码缓冲，直接接管会让相邻 section 共享同一份数组
-          column[i] = BitmapOcclusion.copyOf(words);
+          column[i] = new BitmapOcclusion(words);
         }
       }
       return column;

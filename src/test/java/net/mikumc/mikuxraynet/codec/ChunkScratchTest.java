@@ -323,4 +323,24 @@ class ChunkScratchTest {
     ThreadLocal<?> threadLocal = (ThreadLocal<?>) field.get(null);
     return ((ArrayDeque<?>) threadLocal.get()).size();
   }
+
+  @Test
+  void repeatedOutputRemainsIndependentAfterHandoff() {
+    ChunkScratch.clearThreadLocals();
+    byte[] raw = new TestChunkBuilder(MODERN)
+        .singleValueSection(1, 4096, 0, 0, new int[] {7}).build();
+    Chunk chunk = new ChunkCodec(registry(), MODERN).decode(raw, 1);
+    try (chunk) {
+      byte[] first = chunk.finalizeOutput();
+      byte[] second = chunk.finalizeOutput();
+      assertNotSame(first, second);
+      assertArrayEquals(raw, second);
+      chunk.getSection(0).setBlockState(7, 2);
+      byte[] third = chunk.finalizeOutput();
+      assertArrayEquals(raw, first);
+      assertArrayEquals(raw, second);
+      assertTrue(third.length > raw.length);
+    }
+    assertThrows(IllegalStateException.class, chunk::finalizeOutput);
+  }
 }

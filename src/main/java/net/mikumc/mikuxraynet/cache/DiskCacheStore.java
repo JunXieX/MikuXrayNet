@@ -61,8 +61,8 @@ import net.mikumc.mikuxraynet.config.AntiXrayConfig;
  * 因为 bucket 是整块追加的），{@link #stats()} 暴露持有量与命中率供
  * {@code /mikuxraynet status} 自查。
  *
- * <p><b>线程纪律</b>：全部磁盘 IO 都在本类自有的单线程
- * （{@code MikuXrayNet-DiskCache}）上执行；写入是「提交即返回」，读取带 50ms 预算，超时按未命中降级，
+ * <p><b>线程纪律</b>：磁盘线程（{@code MikuXrayNet-DiskCache}）串行读写，整文件回收交给独立压缩线程。
+ * 写入是「提交即返回」，读取带 50ms 预算，超时按未命中降级，
  * 收尾（{@link #flush}/{@link #invalidateWorld}）带 50ms 预算、超时只停等不取消任务（由磁盘线程自行跑完），
  * 因此既不会阻塞 Netty 线程，也不会把封包工作线程拖过处理时限，更不会在世界卸载时卡住主线程。
  * 该线程的身份用 {@link #DISK_THREAD} 标记判定（不靠线程名，避免被改名/同名外来线程误导）。
@@ -124,7 +124,7 @@ public final class DiskCacheStore implements AutoCloseable {
    * 外来线程读到的恒为 {@code null}，无法伪造，也与 Folia「一区域一线程」的语义天然兼容
    * （区域线程不会被判成缓存线程）。
    */
-  private static final ThreadLocal<Boolean> DISK_THREAD = new ThreadLocal<>();
+  private static final ThreadLocal<DiskCacheStore> DISK_THREAD = new ThreadLocal<>();
 
   /** 区域坐标键（只含不可变类型，不可能钉住世界对象）。 */
   private record RegionKey(String worldName, int regionX, int regionZ) {
@@ -136,7 +136,8 @@ public final class DiskCacheStore implements AutoCloseable {
     private final RegionFile file;
     /** 最近一次访问的单调纳秒（只有磁盘线程写）：闲置关句柄与文件级 LRU 淘汰都用它（不受系统改时间影响）。 */
     private volatile long lastAccessNanos;
-
+    /** 卸载或关停遇到压缩时，文件归还磁盘线程后立即关闭。 */
+    private boolean closeAfterCompact;
 
     /**
      * 本句柄当前「计入」{@link #approximateEntries} 的条目数（只有磁盘线程访问）。
@@ -215,8 +216,8 @@ public final class DiskCacheStore implements AutoCloseable {
    * <p><b>两个线程如何互斥</b>：本类的 {@code open}/{@code stats}/{@code approximateEntries} 等都是
    * 线程安全的，唯一不能并发的是「同一个 {@code RegionFile} 的状态」。做法是磁盘线程在交付压缩任务
    * <b>之前</b>调 {@link RegionFile#beginCompact()} 置独占标志，此后磁盘线程对该文件的所有入口
-   * （读/写/落盘/清理/计数）一律避让并 fail-open；压缩线程跑完 {@code compact} 时清标志（volatile 写，
-   * 充当 release）。因此两个线程从不同时触碰同一份 {@code RegionFile} 状态，也不需要任何锁。
+   * （读/写/落盘/清理/计数）一律避让。只有磁盘线程收到压缩结果后才清标志和记账，
+   * 因此压缩结果发布前不会有新的读写或关闭操作接触该文件。
    */
   private final ExecutorService compactionExecutor;
   /**
@@ -225,7 +226,7 @@ public final class DiskCacheStore implements AutoCloseable {
    * <p>压缩被拆成「一轮一个文件、自链式排程」的多步任务后，可能跨过维护周期（默认 30 秒）；用该标志
    * 避免下一轮维护再起一条会话与旧会话叠加。
    */
-  private final AtomicBoolean compactionRunning = new AtomicBoolean();
+  private boolean compactionRunning; // 会话的建立、推进和结束都在磁盘线程。
 
   private volatile boolean closed;
   /** 最终收尾已经到达磁盘线程，迟到的提交不得再打开区域文件。 */
@@ -271,8 +272,8 @@ public final class DiskCacheStore implements AutoCloseable {
     this.maxFileSizeBytes = config.maxFileSizeMb() <= 0 ? 0L : (long) config.maxFileSizeMb() * 1024L * 1024L;
     this.executor = new ScheduledThreadPoolExecutor(1, runnable -> {
       Thread thread = new Thread(() -> {
-        // 由磁盘线程自身写入身份标记：只有在磁盘线程内执行时才为 true，外来线程无法伪造（见 DISK_THREAD）
-        DISK_THREAD.set(Boolean.TRUE);
+        // 重载时可能有两个实例同时存在，只有本实例的磁盘线程才允许内联执行。
+        DISK_THREAD.set(this);
         try {
           runnable.run();
         } finally {
@@ -283,8 +284,7 @@ public final class DiskCacheStore implements AutoCloseable {
       return thread;
     });
 
-    // 压缩专用线程：不写 DISK_THREAD 身份标记（它本就不是磁盘线程，submit() 因此不会把它误判成
-    // 「已在磁盘线程内」而绕过排队；压缩路径也从不提交任务给磁盘线程，不存在自等自）。
+    // 压缩线程只回投结果，不能内联执行磁盘线程的任务。
     this.executor.setRemoveOnCancelPolicy(true);
     this.compactionExecutor = Executors.newSingleThreadExecutor(runnable -> {
       Thread thread = new Thread(runnable, "MikuXrayNet-DiskCache-Compact");
@@ -386,10 +386,14 @@ public final class DiskCacheStore implements AutoCloseable {
       stats.rejectedBySize.increment();
       return;
     }
-    // 入队前可省去无效编码；额度的最终判定在磁盘线程打开区域文件后进行。
+    // 满额时只允许已计费的槽位刷新。这里仅读占用位，不能从提交线程触碰 LRU 或通道。
     if (entryLimitReached()) {
-      stats.rejectedByCapacity.increment();
-      return;
+      Handle known = open.get(new RegionKey(sanitize(worldName),
+          BufferedLinearV3Format.regionCoordinate(chunkX), BufferedLinearV3Format.regionCoordinate(chunkZ)));
+      if (known == null || !known.file.occupiesSlot(BufferedLinearV3Format.chunkIndex(chunkX, chunkZ))) {
+        stats.rejectedByCapacity.increment();
+        return;
+      }
     }
     if (pendingOps.get() >= config.queueCapacity()) {
       stats.rejectedByBacklog.increment(); // 此前静默返回：积压导致写入被丢弃必须可见
@@ -459,56 +463,42 @@ public final class DiskCacheStore implements AutoCloseable {
   /** 全部落盘并关闭；可重复调用。 */
   @Override
   public void close() {
-    // 必须「先置 closed、再排空」：旧实现把 closed 放在 future.get(...) 之后才置位，于是排空期间
-    // （最长 CLOSE_TIMEOUT_MILLIS ≈ 5s）usable() 仍为 true，工作线程提交的 put/get 会被排到排空任务
-    // 之后执行，在 closeAllHandles 之后重新打开句柄并留在 open 表里——shutdownNow 后无人再关闭它们
-    // （句柄泄漏、文件锁悬挂）。现在 closed 先置位，usable() 立即为 false，新提交一律被拒；
-    // 下面 execute()/submit()/handle() 也都以 closed 为闸，保证「重新打开路径」在 closed 后不可达。
     if (!closeRequested.compareAndSet(false, true)) {
       return;
     }
+    // 先停止接单。已入队的写入排在最终收尾之前，仍可打开文件并交由 close 全量落盘。
     closed = true;
-    // 顺序：先让压缩线程收工，再排空磁盘线程。压缩独占某个句柄的 RegionFile，若在它跑的时候关闭通道，
-    // 压缩会以 ClosedChannelException 失败（数据无损，只是该文件本轮未被回收，且会多一条告警）。
-    // 与下面磁盘线程的关闭同口径：只 shutdown（不再收新任务、让已排入的压缩自然跑完），绝不 shutdownNow
-    // ——中断会毁掉正在进行的 FileChannel 写，把「可能未完成」变成「彻底失败」。
-    compactionExecutor.shutdown();
     try {
-      if (!compactionExecutor.awaitTermination(CLOSE_TIMEOUT_MILLIS, TimeUnit.MILLISECONDS)) {
-        logger.warning("磁盘缓存压缩线程超过 " + CLOSE_TIMEOUT_MILLIS + "ms 仍未收工；"
-            + "本次关闭不再等待它（该区域文件本轮未被压缩回收，缓存只是可选加速，不影响封包链路）");
-      }
-    } catch (InterruptedException exception) {
-      Thread.currentThread().interrupt();
-    }
-    try {
-      executor.submit(() -> {
-        ioFinalized = true;
-        try {
-          flushAll();
-          closeAllHandles();
-          // 压缩超时未收工 → closeAllHandles 会跳过那些句柄；这里在磁盘线程上兜底等待并关闭
-          closeCompactingHandlesAfterShutdown();
-        } catch (Throwable throwable) {
-          fail("关闭磁盘缓存时出现异常", throwable);
-        }
-      });
+      executor.execute(this::finishClose);
     } catch (Throwable throwable) {
+      compactionExecutor.shutdown();
+      executor.shutdown();
       fail("关闭磁盘缓存的最终落盘任务提交失败", throwable);
+      return;
     }
-    // 有序关闭（shutdown 而非 shutdownNow）：不再接受新任务，但让正在执行/已入队的落盘任务自然跑完，
-    // 从而兑现「close 会把脏数据最终落盘」的承诺。绝不 shutdownNow——那会中断正在进行的 FileChannel
-    // 写，而 FileChannel 被中断即永久失效，脏 bucket 反而彻底丢失。
-    executor.shutdown();
+    if (isCacheThread()) {
+      return; // 磁盘线程不能等待自己，也不能互等另一个实例的磁盘线程。
+    }
     try {
       if (!executor.awaitTermination(CLOSE_TIMEOUT_MILLIS, TimeUnit.MILLISECONDS)) {
-        // 硬截止：只提示一次，且不做任何中断。中断只会毁掉正在进行的写、把「可能未持久化」变成
-        // 「彻底丢失」；不打断则磁盘线程会在队列排空后自行结束（fail-open，缓存只是可选加速）。
-        logger.warning("磁盘缓存关闭超过 " + CLOSE_TIMEOUT_MILLIS + "ms 仍未排空，"
-            + "部分缓存条目可能未能持久化（缓存只是可选加速，不影响封包链路与反矿透本身）");
+        logger.warning("磁盘缓存关闭超过 " + CLOSE_TIMEOUT_MILLIS
+            + "ms 仍未排空，后台将继续落盘并释放文件锁");
       }
     } catch (InterruptedException exception) {
       Thread.currentThread().interrupt();
+    }
+  }
+
+  /** 磁盘线程上的最终分界点。若还有文件在压缩，最后一次回投负责关闭它并结束线程。 */
+  private void finishClose() {
+    ioFinalized = true;
+    compactionExecutor.shutdown();
+    try {
+      closeAllHandles();
+    } finally {
+      if (open.isEmpty()) {
+        executor.shutdown();
+      }
     }
   }
 
@@ -608,7 +598,6 @@ public final class DiskCacheStore implements AutoCloseable {
     int regionZ = BufferedLinearV3Format.regionCoordinate(chunkZ);
     Handle handle = handle(worldName, regionX, regionZ, true);
     if (handle == null) {
-      // 已关闭（handle() 在 closed 后返回 null）：不再打开句柄，直接跳过本次写入
       return;
     }
     if (handle.file.lockUnavailable()) {
@@ -623,12 +612,12 @@ public final class DiskCacheStore implements AutoCloseable {
       // 语义：只是少缓存一条（fail-open），压缩结束后后续写入照常。
       return;
     }
-    // 打开已有区域会补入其磁盘条目；之前排队的写入也可能刚用完额度。
-    if (entryLimitReached()) {
+    int chunkIndex = BufferedLinearV3Format.chunkIndex(chunkX, chunkZ);
+    // 打开文件会补记已有条目，入队后也可能发生清理或覆盖。以磁盘线程的状态为准。
+    if (entryLimitReached() && !handle.file.occupiesSlot(chunkIndex)) {
       stats.rejectedByCapacity.increment();
       return;
     }
-    int chunkIndex = BufferedLinearV3Format.chunkIndex(chunkX, chunkZ);
     if (maxFileSizeBytes > 0
         && handle.file.projectedFileSizeAfterPut(chunkIndex, payload.length) >= maxFileSizeBytes) {
       stats.rejectedBySize.increment();
@@ -706,22 +695,12 @@ public final class DiskCacheStore implements AutoCloseable {
     }
   }
 
-  /**
-   * 压缩回收：把垃圾占比过高的区域文件整文件重写，顺带丢弃过期/旧代次条目。
-   *
-   * <p><b>为什么把「一轮多个文件」拆成多个自链式任务</b>：压缩是「整文件重写 + {@code force(true)} +
-   * move」的长任务，与读取共用同一个磁盘线程（{@code MikuXrayNet-DiskCache}）。旧实现把候选文件在一个
-   * 任务里连续压完，这期间提交的读取全部排在长任务之后、50ms 预算内跑不到 → 记未命中 → 上层回退重写，
-   * 缓存近乎失效。这里改为：一次只压一个文件（单轮工作量上限仍由 {@code compact-per-pass} 决定），
-   * 压完隔 {@link #COMPACT_YIELD_MILLIS} 毫秒再排下一个——空档里新提交的读取能被立刻处理，长阻塞被
-   * 切到「单文件」粒度。全部磁盘 IO 仍只在该单线程上执行，因此不引入任何并发（RegionFile 的单线程
-   * 纪律、关闭时的排空顺序、fail-open 与计数语义全部不变）。
-   */
+  /** 磁盘线程按轮挑选垃圾占比过高的文件，上一份文件交回后才调度下一份。 */
   private void compactGarbage() {
-    if (!compactionRunning.compareAndSet(false, true)) {
-      // 上一条压缩会话尚未结束（跨维护周期）：跳过本轮，避免叠加
+    if (compactionRunning || closed) {
       return;
     }
+    compactionRunning = true;
     try {
       int budget = Math.max(1, config.compactPerPass());
       List<RegionKey> candidates = new ArrayList<>();
@@ -746,13 +725,9 @@ public final class DiskCacheStore implements AutoCloseable {
           }
         }
       }
-      if (candidates.isEmpty()) {
-        compactionRunning.set(false);
-        return;
-      }
       scheduleCompactStep(candidates, 0);
     } catch (Throwable throwable) {
-      compactionRunning.set(false);
+      compactionRunning = false;
       fail("磁盘缓存压缩回收调度失败（已跳过本轮）", throwable);
     }
   }
@@ -760,7 +735,7 @@ public final class DiskCacheStore implements AutoCloseable {
   /** 排程压缩会话的第 {@code index} 个文件；每步之间让出磁盘线程，见 {@link #compactGarbage()} 说明。 */
   private void scheduleCompactStep(List<RegionKey> candidates, int index) {
     if (closed || index >= candidates.size()) {
-      compactionRunning.set(false);
+      compactionRunning = false;
       return;
     }
     RegionKey key = candidates.get(index);
@@ -768,18 +743,12 @@ public final class DiskCacheStore implements AutoCloseable {
       executor.schedule(() -> startCompact(candidates, key, index), COMPACT_YIELD_MILLIS,
           TimeUnit.MILLISECONDS);
     } catch (Throwable throwable) {
-      compactionRunning.set(false);
+      compactionRunning = false;
       fail("磁盘缓存压缩回收排程失败（已中止本轮）", throwable);
     }
   }
 
-  /**
-   * 【磁盘线程】把第 {@code index} 个文件交给压缩线程：<b>先置独占标志再交付</b>，然后继续排下一个。
-   *
-   * <p>顺序是本设计的全部要害：置标志发生在提交之前，因此「磁盘线程此后对该文件的每次访问都会看到
-   * {@code true} 并避让」与「压缩线程开始改写该文件状态」之间不存在窗口（见 {@link RegionFile#beginCompact()}）。
-   * 压缩完成后由压缩线程在 {@code compact} 的 finally 里清标志，并接着排下一个文件。
-   */
+  /** 磁盘线程先置独占标志，直至收尾回投在同一线程上执行。 */
   private void startCompact(List<RegionKey> candidates, RegionKey key, int index) {
     Handle handle = !closed ? open.get(key) : null;
     if (handle == null || handle.file.isCompacting()) {
@@ -799,49 +768,47 @@ public final class DiskCacheStore implements AutoCloseable {
     }
   }
 
-  /** 压缩线程独占 RegionFile；独占结束后，句柄记账和关闭仍由磁盘线程执行。 */
+  /** 每轮至多一个在途文件。收尾是句柄所有权的移交，不占用可被拒绝的读写队列额度。 */
   private void runCompact(List<RegionKey> candidates, RegionKey key, Handle handle, int nextIndex) {
+    RegionFile.Compaction result = null;
+    Throwable failure = null;
     try {
-      int dropped = 0;
-      Throwable failure = null;
-      try {
-        dropped = handle.file.compact((chunkIndex, entry) -> keepEntry(entry));
-      } catch (Throwable throwable) {
-        failure = throwable;
-      }
-      // 收尾（记账 / 失败关闭）一律回投磁盘线程：那是 Handle 与 RegionFile 状态唯一的合法所有者。
-      final int compactDropped = dropped;
-      final Throwable compactFailure = failure;
-      if (!execute(() -> finishCompact(key, handle, compactDropped, compactFailure))) {
-        // 关闭时已有最终清理任务；积压时保留句柄，重开后重新计入实际条目。
-        logger.fine("磁盘缓存压缩收尾未能回投磁盘线程，条目计数将在重开时校正");
-      }
-    } finally {
-      scheduleCompactStep(candidates, nextIndex);
+      result = handle.file.compactExclusive((chunkIndex, entry) -> !isExpired(entry));
+    } catch (Throwable throwable) {
+      failure = throwable;
     }
+    RegionFile.Compaction completed = result;
+    Throwable error = failure;
+    executor.execute(() -> {
+      handle.file.endCompact();
+      try {
+        finishCompact(key, handle, completed, error);
+      } finally {
+        if (ioFinalized) {
+          executor.shutdown();
+        } else {
+          scheduleCompactStep(candidates, nextIndex);
+        }
+      }
+    });
   }
 
-  /** 【磁盘线程】压缩收工后的记账与失败清理（见 {@link #runCompact} 的线程纪律说明）。 */
-  private void finishCompact(RegionKey key, Handle handle, int dropped, Throwable failure) {
+  /** 只在磁盘线程发布成功替换后的条目数。失败或跳过压缩都不应虚增过期清理计数。 */
+  private void finishCompact(RegionKey key, Handle handle, RegionFile.Compaction result, Throwable failure) {
     if (failure != null) {
-      fail("磁盘缓存压缩回收失败，已关闭该区域文件句柄：" + handle.file.path(), failure);
       removeAndClose(key, handle);
+      fail("磁盘缓存压缩回收失败，已关闭该区域文件句柄：" + handle.file.path(), failure);
       return;
     }
-    if (dropped > 0) {
-      handle.accountedEntries = Math.max(0L, handle.accountedEntries - dropped);
-      approximateEntries.updateAndGet(value -> Math.max(0, value - dropped));
+    if (result != null) {
+      stats.expiredRemoved.add(result.dropped());
+      int delta = result.kept() - (int) handle.accountedEntries;
+      handle.accountedEntries = result.kept();
+      approximateEntries.addAndGet(delta);
     }
-
-  }
-
-  /** 条目保留判定：只按过期时间丢弃（内容新鲜度由负载里的原始字节指纹保证，见类注释）。 */
-  private boolean keepEntry(BufferedLinearV3Format.Entry entry) {
-    if (isExpired(entry)) {
-      stats.expiredRemoved.increment();
-      return false;
+    if (handle.closeAfterCompact || ioFinalized || handle.file.lockUnavailable()) {
+      removeAndClose(key, handle);
     }
-    return true;
   }
 
   /** 关闭长时间未使用的句柄，避免打开的文件描述符与内存随世界规模增长。 */
@@ -872,67 +839,6 @@ public final class DiskCacheStore implements AutoCloseable {
     for (Map.Entry<RegionKey, Handle> entry : open.entrySet()) {
       removeAndClose(entry.getKey(), entry.getValue());
     }
-    approximateEntries.set(0);
-  }
-
-  /** 压缩收尾兜底的最长等待（秒）。 */
-  private static final int COMPACT_DRAIN_SECONDS = 5;
-
-  /** 压缩收尾兜底的轮询间隔（毫秒）。 */
-  private static final long COMPACT_DRAIN_POLL_MILLIS = 20L;
-
-  /**
-   * 关闭时若压缩线程超时仍未收工，对那些「因压缩独占而被 {@link #removeAndClose} 跳过」的句柄做兜底关闭。
-   *
-   * <p><b>为什么需要</b>：{@code close()} 先等压缩线程（{@code CLOSE_TIMEOUT_MILLIS}），超时后仍继续
-   * 排空磁盘线程；{@code closeAllHandles} → {@code removeAndClose} 见到 {@code isCompacting()} 会整条跳过。
-   * 而压缩结束后 {@code runCompact} 的收尾 {@code execute(finishCompact)} 会因 {@code closed} 被拒——
-   * 于是该 {@code FileChannel} 与文件锁<b>永远没人关闭</b>（每次 reload 泄漏一个句柄与一把锁）。
-   *
-   * <p><b>安全前提</b>：本方法只在 {@code close()} 里、且仍在<b>磁盘线程</b>上执行；此刻压缩线程早已
-   * {@code shutdown()} + {@code awaitTermination}，唯一可能的并发是「那一轮压缩马上跑完」。因此这里
-   * 自旋等待 {@code isCompacting()} 变为 false（有硬上限），一旦看到 false，说明压缩线程已经不再触碰
-   * 该 {@code RegionFile}，随后在同一线程上 close 不会与任何写者交错。
-   */
-  private void closeCompactingHandlesAfterShutdown() {
-    // 绝大多数关闭都没有未收工的压缩：先做一次零分配的快速判断，避免每次关闭都多遍历一遍句柄表。
-    boolean anyCompacting = false;
-    for (Handle handle : open.values()) {
-      if (handle.file.isCompacting()) {
-        anyCompacting = true;
-        break;
-      }
-    }
-    if (!anyCompacting) {
-      return;
-    }
-    // 截止时刻对整个循环只算一次：逐个文件各自等满 5 秒会让「N 个文件都卡住」变成 N×5 秒，
-    // 而本方法跑在磁盘线程上、close() 还在等它收工。
-    long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(COMPACT_DRAIN_SECONDS);
-    boolean warned = false;
-    for (Map.Entry<RegionKey, Handle> entry : open.entrySet()) {
-      Handle handle = entry.getValue();
-      while (handle.file.isCompacting()) {
-        if (System.nanoTime() >= deadline) {
-          if (!warned) {
-            warned = true;
-            logger.warning("磁盘缓存关闭时仍有区域文件处于压缩中且未在 "
-                + COMPACT_DRAIN_SECONDS + " 秒内收工，相关句柄留待进程退出时释放（缓存只是可选加速）");
-          }
-          break;
-        }
-        try {
-          Thread.sleep(COMPACT_DRAIN_POLL_MILLIS);
-        } catch (InterruptedException interrupted) {
-          Thread.currentThread().interrupt();
-          break;
-        }
-      }
-      if (handle.file.isCompacting()) {
-        continue; // 仍是压缩独占：绝不能在压缩线程还在用它时关闭通道
-      }
-      removeAndClose(entry.getKey(), handle);
-    }
   }
 
   /**
@@ -959,9 +865,8 @@ public final class DiskCacheStore implements AutoCloseable {
    */
   private void removeAndClose(RegionKey key, Handle handle, boolean deleteFile) {
     if (handle.file.isCompacting()) {
-      // 该文件正被压缩线程独占：绝不能在压缩进行中关闭它的通道（那会让压缩以 ClosedChannelException
-      // 失败）。留给下一次维护重试；压缩线程自身的失败路径也会调本方法，那时标志已由 compact 的
-      // finally 清除，不受此判定影响。
+      // 普通淘汰不会选中压缩中的文件。卸载和关停必须等到归还所有权再关闭。
+      handle.closeAfterCompact = true;
       return;
     }
     if (!open.remove(key, handle)) {
@@ -1015,9 +920,8 @@ public final class DiskCacheStore implements AutoCloseable {
    */
   private Handle handle(String worldName, int regionX, int regionZ, boolean create)
       throws IOException {
-    if (closed) {
-      // 关闭后绝不再打开新句柄：这是「重新打开路径在 closed 后不可达」的最后一道闸（前两道是
-      // usable() 与 execute()/submit()）。返回 null 由调用方按未命中/跳过处理。
+    // closed 拒绝新提交。排在 finishClose 前面的写入仍要落盘，之后才禁止打开句柄。
+    if (ioFinalized || (closed && !create)) {
       return null;
     }
     // 键里存<b>sanitize 后</b>的世界名：物理文件就是按 sanitize 名落盘的，若键里存原始名，
@@ -1048,6 +952,12 @@ public final class DiskCacheStore implements AutoCloseable {
         }
       }
       file = RegionFile.open(path, config.bucketCacheSize());
+      if (file.lockUnavailable()) {
+        // 空壳句柄无法自行重新取锁。持续访问还会刷新闲置时间，令其永远无法恢复。
+        file.close();
+        recordOpenFailure(key, new IOException("区域文件锁暂不可用"));
+        return null;
+      }
     } catch (IOException unavailable) {
       // 打不开 ≠ 损坏：文件内容没被判断过，删除只会白丢一份可能仍可用的缓存（而且删除本身也会失败）。
       recordOpenFailure(key, unavailable);
@@ -1300,15 +1210,10 @@ public final class DiskCacheStore implements AutoCloseable {
 
   // ------------------------------------------------------------------ 调度
 
-  /**
-   * 提交一个不等待结果的任务（写入、落盘等）。
-   *
-   * @return true = 已成功入队（任务一定会被执行）；false = 未入队（已关闭 / 积压被拒 / 提交异常）。
-   *         调用方若依赖「任务必然执行」来做收尾（如压缩后的记账），必须检查该返回值。
-   */
-  private boolean execute(ThrowingRunnable task) {
+  /** 普通异步写入和分批落盘受容量限制，压缩归还和关停不走此入口。 */
+  private void execute(ThrowingRunnable task) {
     if (!reserveOperation()) {
-      return false;
+      return;
     }
     try {
       executor.execute(() -> {
@@ -1322,15 +1227,13 @@ public final class DiskCacheStore implements AutoCloseable {
           pendingOps.decrementAndGet();
         }
       });
-      return true;
     } catch (Throwable throwable) {
       pendingOps.decrementAndGet();
       stats.errors.increment();
-      return false;
     }
   }
 
-  /** 含排队和正在执行的操作，额度由 CAS 一次申请。周期维护和最终关停不占该额度。 */
+  /** 读写额度包含排队和正在执行的任务。维护、压缩归还和生命周期收尾不占普通额度。 */
   private boolean reserveOperation() {
     if (closed || executor.isShutdown()) {
       return false;
@@ -1350,7 +1253,7 @@ public final class DiskCacheStore implements AutoCloseable {
     if (closed || executor.isShutdown()) {
       return null;
     }
-    if (isCacheThread()) {
+    if (DISK_THREAD.get() == this) {
       try {
         return task.call();
       } catch (Throwable throwable) {
@@ -1411,23 +1314,19 @@ public final class DiskCacheStore implements AutoCloseable {
    *   <li><b>等待预算压到毫秒级</b>（见 {@link #FLUSH_WAIT_MILLIS}）：世界卸载与配置热重载都在主线程上，
    *       不能为等磁盘线程（可能正在压缩）而卡住主线程。</li>
    * </ol>
-   * 队列满时直接跳过、异常只记日志并计数——与 {@link #submit} 一致的 fail-open。
+   * 世界卸载和重载由生命周期事件触发，与关停一样不应因区块读写占满额度而丢失。
    */
   private void submitBounded(Callable<?> task, long waitMillis) {
-    // 与 execute()/submit() 同理：closed 后一律不再提交（关闭中的排空由 close() 直接 submit，不走这里）。
-    if (closed || executor == null || executor.isShutdown()) {
+    if (closed || executor.isShutdown()) {
       return;
     }
-    if (isCacheThread()) {
+    if (DISK_THREAD.get() == this) {
       // 已在磁盘线程内：直接执行，避免自等自（与 submit() 同理）
       try {
         task.call();
       } catch (Throwable throwable) {
         fail("磁盘缓存收尾操作失败（已在磁盘线程内直接降级）", throwable);
       }
-      return;
-    }
-    if (!reserveOperation()) {
       return;
     }
     Future<?> future;
@@ -1440,12 +1339,9 @@ public final class DiskCacheStore implements AutoCloseable {
         } catch (Throwable throwable) {
           // 在这里就地记录：调用方超时返回后没人再看 future 的异常，否则失败会被静默吞掉
           fail("磁盘缓存收尾操作失败（本次按无操作跳过，不影响链路）", throwable);
-        } finally {
-          pendingOps.decrementAndGet();
         }
       });
     } catch (Throwable throwable) {
-      pendingOps.decrementAndGet();
       fail("磁盘缓存收尾任务提交失败", throwable);
       return;
     }
@@ -1465,7 +1361,7 @@ public final class DiskCacheStore implements AutoCloseable {
 
   private static boolean isCacheThread() {
     // 身份判定而非线程名判定：标记只由磁盘线程自己写入，名字被改或被伪造都影响不到它
-    return Boolean.TRUE.equals(DISK_THREAD.get());
+    return DISK_THREAD.get() != null;
   }
 
   private void fail(String message, Throwable throwable) {

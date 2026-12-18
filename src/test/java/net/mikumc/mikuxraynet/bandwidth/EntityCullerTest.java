@@ -1948,4 +1948,73 @@ class EntityCullerTest {
       };
     }
   }
+
+  @Test
+  void playerWorldChangeInvalidatesPendingRaysAndSkipsForeignRotation() {
+    ThrottleStats stats = new ThrottleStats();
+    EntityCuller culler = newCuller(stats);
+    PlayerStub player = new PlayerStub();
+    EntityStub entity = new EntityStub(91_001, new WorldStub());
+    culler.onTrack(new PlayerTrackEntityEvent(player.proxy(), entity.proxy()));
+    player.world.rename("world_nether");
+    culler.publishAsync(player.proxy(), entity.proxy(), WORLD_NAME,
+        asyncResult(entity.id(), player), true, true, 3L);
+    assertEquals(0, culler.hiddenCount(), "玩家已离开，原世界迟到的遮挡判定失效");
+    player.world.rename(WORLD_NAME);
+    culler.evaluate(player.proxy(), entity.proxy(), true);
+    player.world.rename("world_nether");
+    player.setPosition(100.0D, 65.0D, 100.0D);
+    culler.recheck(player.proxy());
+    assertEquals(1, culler.hiddenCount(), "不同世界的同坐标不触发近距恢复");
+    assertEquals(0, player.showCalls.get());
+    player.world.rename(WORLD_NAME);
+    culler.recheck(player.proxy());
+    assertEquals(0, culler.hiddenCount());
+    assertEquals(1, player.showCalls.get());
+  }
+
+  @Test
+  void duplicateIdRepairsRotationBeforeTheOldInstanceIsPruned() {
+    var rotation = new EntityCuller.TrackedRotation();
+    WorldStub world = new WorldStub();
+    EntityStub old = new EntityStub(91_002, world);
+    EntityStub next = new EntityStub(old.id(), world);
+    rotation.add(old.proxy());
+    var firstRegistration = rotation.registration(old.proxy());
+    assertTrue(firstRegistration != null);
+    assertFalse(rotation.add(old.proxy(), old.id()));
+    assertTrue(firstRegistration == rotation.registration(old.proxy()));
+    old.foreign = true;
+    int before = old.stateReads();
+    assertTrue(rotation.add(next.proxy(), next.id()));
+    assertEquals(-1, rotation.remove(old.proxy()), "迟到的旧 untrack 不得删新实例");
+    assertEquals(before, old.stateReads());
+    assertTrue(rotation.registration(old.proxy()) == null);
+    assertEquals(List.of(next.proxy()), rotation.nextBatch(4));
+    var registration = rotation.registration(next.proxy());
+    assertEquals(next.id(), rotation.remove(next.proxy()));
+    rotation.add(next.proxy());
+    assertTrue(registration != rotation.registration(next.proxy()), "同实例重进也必须更换登记");
+  }
+
+  @Test
+  void removalAtCursorAndTailWrapsToTheFirstSurvivor() {
+    var rotation = new EntityCuller.TrackedRotation();
+    WorldStub world = new WorldStub();
+    Entity a = new EntityStub(91_003, world).proxy();
+    Entity b = new EntityStub(91_004, world).proxy();
+    Entity c = new EntityStub(91_005, world).proxy();
+    rotation.add(a);
+    rotation.add(b);
+    rotation.add(c);
+    assertEquals(List.of(a), rotation.nextBatch(1));
+    rotation.remove(b.getEntityId());
+    assertEquals(List.of(c, a), rotation.nextBatch(2));
+    rotation.remove(c);
+    assertEquals(List.of(a), rotation.nextBatch(2));
+    rotation.remove(a);
+    assertTrue(rotation.nextBatch(1).isEmpty());
+    rotation.add(c);
+    assertEquals(List.of(c), rotation.nextBatch(1));
+  }
 }

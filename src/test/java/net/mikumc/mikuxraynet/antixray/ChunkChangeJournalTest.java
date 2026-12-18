@@ -17,6 +17,103 @@ class ChunkChangeJournalTest {
   private static final UUID SECOND = UUID.randomUUID();
 
   @Test
+  void lateOlderOpenCannotDisplaceNewerSessionOrItsReadyQueue() {
+    ChunkChangeJournal journal = new ChunkChangeJournal();
+    var current = journal.open(FIRST, "world", 0, 0, 8L);
+    journal.record(FIRST, "world", 1, 2, 3);
+    assertTrue(journal.written(FIRST, current).schedule());
+    var late = journal.open(FIRST, "world", 0, 0, 7L);
+    assertFalse(journal.written(FIRST, late).current());
+    assertFalse(journal.finish(late, false));
+    assertSame(current, journal.poll(current.receiver));
+    assertTrue(journal.hasPending(current));
+    assertFalse(journal.isCurrent(FIRST, journal.open(FIRST, "world", 1, 0, 7L)));
+  }
+
+  @Test
+  void repeatedSingleCellRetainsItsLastRevisionWhenSectionExpands() {
+    ChunkChangeJournal journal = new ChunkChangeJournal();
+    var ticket = journal.open(FIRST, "world", 0, 0);
+    journal.record(FIRST, "world", 15, 15, 15);
+    journal.record(FIRST, "world", 15, 15, 15);
+    journal.written(FIRST, ticket);
+    int[] cells = new int[3];
+    long[] revisions = new long[1];
+    assertEquals(1, journal.take(ticket, 1, cells, revisions));
+    journal.record(FIRST, "world", 7, 8, 9);
+    journal.acknowledge(ticket, cells, 1, revisions);
+    int[] remaining = new int[6];
+    assertEquals(1, journal.take(ticket, 2, remaining));
+    assertArrayEquals(new int[] {7, 8, 9, 0, 0, 0}, remaining);
+  }
+
+  @Test
+  void refreshBarrierRetainsRewrittenCellsAndReleasesCoveredSectionsExactlyOnce() {
+    ChunkChangeJournal journal = new ChunkChangeJournal(2, () -> { });
+    var ticket = journal.open(FIRST, "world", -1, -1, 7L);
+    journal.record(FIRST, "world", -16, -16, -16);
+    journal.record(FIRST, "world", -1, -1, -1);
+    journal.record(FIRST, "world", -1, 0, -1);
+    journal.written(FIRST, ticket);
+    assertSame(ticket, journal.poll(ticket.receiver));
+    journal.prepareWholeColumnRefresh(ticket);
+    journal.record(FIRST, "world", -1, -1, -1); // 同段最后一格在刷新期间再次变化。
+    journal.completeWholeColumnRefresh(ticket);
+    journal.completeWholeColumnRefresh(ticket);
+
+    assertSame(ticket, journal.poll(ticket.receiver));
+    int[] cells = new int[9];
+    long[] revisions = new long[3];
+    assertEquals(1, journal.take(ticket, 3, cells, revisions));
+    assertArrayEquals(new int[] {-1, -1, -1, 0, 0, 0, 0, 0, 0}, cells);
+    var other = journal.open(FIRST, "world", 0, 0, 7L);
+    journal.record(FIRST, "world", 0, 0, 0);
+    assertFalse(journal.isTruncated(other), "被完整覆盖的段必须释放名额");
+    journal.record(FIRST, "world", 0, 16, 0);
+    assertTrue(journal.isTruncated(other), "重复完成不得多释放一个名额");
+    journal.acknowledge(ticket, cells, 1, revisions);
+    assertTrue(journal.finish(ticket, true));
+  }
+
+  @Test
+  void oldGenerationEvictedRefreshCannotPlaceBarrierOnRejoinedPlayersTicket() {
+    ChunkChangeJournal journal = new ChunkChangeJournal();
+    var current = journal.open(FIRST, "world", 0, 0, 2L);
+    journal.record(FIRST, "world", 1, 2, 3);
+    assertNull(journal.prepareWholeColumnRefresh(FIRST,
+        new ChunkChangeJournal.Column("world", 0, 0, 1L)));
+    var replacement = journal.open(FIRST, "world", 0, 0, 2L);
+    assertFalse(journal.isCurrent(FIRST, current));
+    assertTrue(journal.written(FIRST, replacement).dirty());
+    int[] cells = new int[3];
+    assertEquals(1, journal.take(replacement, 1, cells));
+    assertArrayEquals(new int[] {1, 2, 3}, cells);
+  }
+
+  @Test
+  void revisionsAcrossPageBoundariesSurviveMixedAcknowledgements() {
+    ChunkChangeJournal journal = new ChunkChangeJournal();
+    var ticket = journal.open(FIRST, "world", 0, 0);
+    int[] positions = {15, 0, 3, 0, 0, 4, 15, 15, 15}; // 位 63、64、4095。
+    journal.recordSection(FIRST, "world", positions, 3);
+    journal.written(FIRST, ticket);
+    int[] cells = new int[9];
+    long[] revisions = new long[3];
+    assertEquals(3, journal.take(ticket, 3, cells, revisions));
+    assertArrayEquals(positions, cells);
+    journal.record(FIRST, "world", 0, 0, 4);
+    journal.acknowledge(ticket, cells, 3, revisions);
+    int[] remaining = new int[3];
+    assertEquals(1, journal.take(ticket, 1, remaining));
+    assertArrayEquals(new int[] {0, 0, 4}, remaining);
+    journal.acknowledge(ticket, remaining, 1);
+    assertFalse(journal.hasPending(ticket));
+    journal.record(FIRST, "world", 0, 0, 4);
+    journal.acknowledge(ticket, cells, 3, revisions);
+    assertTrue(journal.hasPending(ticket), "重新分配的同段和同格不能被旧修订号确认");
+  }
+
+  @Test
   void onlyActualWriteMakesThatRecipientsChangesReady() {
     ChunkChangeJournal journal = new ChunkChangeJournal();
     var a = journal.open(FIRST, "world", -1, 0);

@@ -101,6 +101,7 @@ class PlayerMonitorRescheduleTest {
     private boolean removedAtSchedule;
     /** 模拟「退役回调先于入账到达」：调用退役回调后仍返回句柄。 */
     private boolean retireBeforeEnroll;
+    private Runnable duringSchedule;
 
     private SchedulerStub() {
       this.proxy = (EntityScheduler) Proxy.newProxyInstance(EntityScheduler.class.getClassLoader(),
@@ -117,6 +118,11 @@ class PlayerMonitorRescheduleTest {
         }
         TaskStub task = new TaskStub();
         tasks.add(task);
+        if (duringSchedule != null) {
+          Runnable action = duringSchedule;
+          duringSchedule = null;
+          action.run();
+        }
         if (removedAtSchedule) {
           if (retired != null) {
             retired.run();
@@ -442,6 +448,54 @@ class PlayerMonitorRescheduleTest {
       assertFalse(invokeSchedule(monitor, player, 20L),
           monitor.name() + "：实体已被移除时必须回报「没有存活注册」");
       assertEquals(0, live(monitor), monitor.name() + "：登记失败不得留下条目");
+    }
+  }
+
+  @Test
+  void lateHandleCannotDisplaceTheNewOwner() throws Exception {
+    for (MonitorUnderTest monitor : monitors()) {
+      SchedulerStub first = new SchedulerStub();
+      SchedulerStub second = new SchedulerStub();
+      PlayerStub player = new PlayerStub(first);
+      first.duringSchedule = () -> {
+        player.scheduler = second.proxy;
+        monitor.changedWorld().accept(player.proxy);
+      };
+      monitor.postRespawn().accept(player.proxy);
+      assertTrue(first.tasks.get(0).cancelled, monitor.name());
+      assertFalse(second.tasks.get(0).cancelled, monitor.name());
+      first.retiredCallbacks.get(0).run();
+      monitor.changedWorld().accept(player.proxy);
+      assertEquals(1, second.schedules, monitor.name());
+      assertEquals(1, live(monitor), monitor.name());
+    }
+  }
+
+  @Test
+  void quitDuringSchedulingCancelsTheReturningHandle() throws Exception {
+    for (MonitorUnderTest monitor : monitors()) {
+      SchedulerStub scheduler = new SchedulerStub();
+      Player player = new PlayerStub(scheduler).proxy;
+      scheduler.duringSchedule = () -> monitor.quit().accept(player);
+      monitor.postRespawn().accept(player);
+      assertTrue(scheduler.tasks.get(0).cancelled, monitor.name());
+      assertEquals(0, live(monitor), monitor.name());
+    }
+  }
+
+  @Test
+  void reentrantSameOwnerSharesTheReservationAndCancelledHandlesAreReplaced() throws Exception {
+    for (MonitorUnderTest monitor : monitors()) {
+      SchedulerStub scheduler = new SchedulerStub();
+      Player player = new PlayerStub(scheduler).proxy;
+      scheduler.duringSchedule = () -> monitor.changedWorld().accept(player);
+      monitor.postRespawn().accept(player);
+      assertEquals(1, scheduler.schedules, monitor.name());
+      scheduler.tasks.get(0).cancelled = true;
+      monitor.changedWorld().accept(player);
+      assertEquals(2, scheduler.schedules, monitor.name());
+      assertFalse(scheduler.tasks.get(1).cancelled, monitor.name());
+      assertEquals(1, live(monitor), monitor.name());
     }
   }
 }

@@ -7,7 +7,9 @@ import io.papermc.paper.threadedregions.scheduler.EntityScheduler;
 import io.papermc.paper.threadedregions.scheduler.ScheduledTask;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashMap;
 import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -431,32 +433,8 @@ public final class EntityCuller implements Listener {
     }
   }
 
-  /** 每个在线玩家的周期复检注册（owner 身份 + 句柄，见 {@link RecheckTask}）。 */
-  private final ConcurrentHashMap<UUID, RecheckTask> recheckTasks = new ConcurrentHashMap<>();
-
-  /**
-   * 一次周期复检注册：登记时的 owner + 句柄 + 退役标志。
-   *
-   * <p>退役回调跑在关键代码里、只能做内存记账，且必须能回答「摘的是不是我自己那条」——所以回调持有本
-   * 对象、用 {@code recheckTasks.remove(playerId, entry)} 按<b>注册身份</b>摘除；{@code owner} 用来识别
-   * 「实体换了调度器」的旧注册（它已不可能再回调本玩家，应判为不存活并重排）。
-   */
-  static final class RecheckTask {
-    private final EntityScheduler owner;
-    private volatile ScheduledTask handle;
-    private volatile boolean retired;
-
-    RecheckTask(EntityScheduler owner) {
-      this.owner = owner;
-    }
-
-    /** 未退役、句柄在、未被取消，且 owner 未被换掉（{@code null} = 不比较）。 */
-    boolean isLive(EntityScheduler current) {
-      ScheduledTask task = handle;
-      return !retired && task != null && !task.isCancelled()
-          && (current == null || owner == current);
-    }
-  }
+  /** 每个在线玩家最多一条周期任务，按注册身份退役。 */
+  private final ConcurrentHashMap<UUID, PlayerTaskSlot> recheckTasks = new ConcurrentHashMap<>();
 
   /**
    * 热重载恢复链路（每个「账本被 drain 但尚未恢复」的实体一条）：{@code stop()} 必须把它们一起取消。
@@ -896,7 +874,7 @@ public final class EntityCuller implements Listener {
    * 为单个玩家登记（或复用）周期复检任务；返回此刻是否有一条存活注册。
    *
    * <p>幂等：复活与切维可能在同一 tick 连发两个事件，两次调用都收敛到<b>恰好一条</b>存活任务。需要重排时
-   * 先登记、再入账、最后取消旧句柄——任何时刻最多一条存活任务，且没有「旧的已取消、新的还没登记」的空窗。
+   * 先占位并作废旧句柄，调度期间的重入事件和退出都只能影响各自的注册。
    * {@code runAtFixedRate} 对已移除实体返回 {@code null}（两个回调都不会被调用），此时不重试：调用点都是
    * 「实体必然有效」的阶段，null 只意味着玩家正在并发退出。
    */
@@ -911,36 +889,20 @@ public final class EntityCuller implements Listener {
       // 实体已退役 / 包装正在替换：本次不登记，交给下一个正常阶段（登录 / 复活完成 / 切维完成）补上
       return false;
     }
-    RecheckTask existing = recheckTasks.get(playerId);
+    PlayerTaskSlot existing = recheckTasks.get(playerId);
     if (existing != null && existing.isLive(owner)) {
       return true;
     }
-    RecheckTask entry = new RecheckTask(owner);
-    ScheduledTask task = Schedulers.repeatOnEntity(plugin, player, interval, interval,
-        () -> recheck(player), () -> retireRecheck(playerId, entry));
-    if (task == null) {
+    PlayerTaskSlot entry = new PlayerTaskSlot(owner, this::cancelQuietly);
+    if (!PlayerTaskSlot.reserve(recheckTasks, playerId, existing, entry)) {
       return false;
     }
-    entry.handle = task;
-    RecheckTask previous = recheckTasks.put(playerId, entry);
-    if (previous != null) {
-      // 旧注册已被新注册替换：它的退役回调按身份摘不到新条目（见 retireRecheck），句柄必须由这里取消，
-      // 否则旧任务会继续按自己的周期跑（同一玩家两条复检）。
-      cancelQuietly(previous.handle);
-    }
-    // 入账后再读一次 volatile（与 hide() / stop() 同一套收口）：
-    // ① retired 可能先于入账到达（退役回调里的 remove 找不到条目），这条注册已是死句柄，不能留表；
-    // ② stop() 的取消循环可能在本次入账之前就跑完了，它永远看不到这一条，必须自己取消。
-    if (stopping || entry.retired) {
-      recheckTasks.remove(playerId, entry);
-      cancelQuietly(task);
-      return false;
-    }
-    return true;
+    return entry.start(plugin, interval, () -> recheck(player),
+        () -> retireRecheck(playerId, entry), () -> !stopping);
   }
 
   /** 退役回调：只做内存记账（Javadoc：retired 在关键代码里执行）；按注册身份摘除，迟到者摘不到新注册。 */
-  private void retireRecheck(UUID playerId, RecheckTask entry) {
+  private void retireRecheck(UUID playerId, PlayerTaskSlot entry) {
     entry.retired = true;
     recheckTasks.remove(playerId, entry);
   }
@@ -973,9 +935,9 @@ public final class EntityCuller implements Listener {
   private final AtomicBoolean cancelFailureNoticed = new AtomicBoolean();
 
   private void cancelRecheckTask(UUID playerId) {
-    RecheckTask task = recheckTasks.remove(playerId);
+    PlayerTaskSlot task = recheckTasks.remove(playerId);
     if (task != null) {
-      cancelQuietly(task.handle);
+      task.cancel();
     }
   }
 
@@ -990,11 +952,7 @@ public final class EntityCuller implements Listener {
    */
   private void cancelRecheckTasks() {
     for (UUID playerId : new ArrayList<>(recheckTasks.keySet())) {
-      RecheckTask task = recheckTasks.remove(playerId);
-      if (task != null) {
-        // 单条取消失败不能中断整轮：否则后面的玩家任务全部漏取消，钉住整个已停用的旧实例
-        cancelQuietly(task.handle);
-      }
+      cancelRecheckTask(playerId);
     }
   }
 
@@ -1031,7 +989,7 @@ public final class EntityCuller implements Listener {
    */
   @EventHandler(ignoreCancelled = true)
   public void onTrack(PlayerTrackEntityEvent event) {
-    if (!active()) {
+    if (stopping || !active()) {
       return;
     }
     Player player = event.getPlayer();
@@ -1062,7 +1020,9 @@ public final class EntityCuller implements Listener {
     UUID playerId = player.getUniqueId();
     boolean wasHidden = isHiddenInstance(playerId, entity, entityId);
     // 登记进轮转队列：这是「入场那一刻评估一次」之外的兜底，保证之后出现的遮挡也能被发现
-    rotation(playerId).add(entity);
+    if (rotation(playerId).add(entity, entityId)) {
+      removeEntityState(playerId, entityId);
+    }
     // 入场首评也走同一套「玩家侧快照」：一次追踪事件只评估这一个实体，因此这里建一个 Cycle
     // 与周期路径等价（世界引用/世界名已在上面读好，坐标与朝向各读一次）。
     submitRaycast(player, entity, RecheckMode.INITIAL, new Cycle(player, world, worldName));
@@ -1095,8 +1055,7 @@ public final class EntityCuller implements Listener {
       // 通道②是「远距离已隐藏实体唯一的再评估入口」——玩家在 40 格外把挡墙挖开后，只有轮转复检能把它
       // 恢复可见。若这里无条件摘除，该实体就再也进不了通道②，玩家必须走近 32 格才看得见（该显示却仍隐藏）。
       // 保留的代价是有界的：账本条目在 showIfHidden 成功后即摘除，实体真正失效/玩家退出也会整体清空。
-      Map<Integer, HiddenEntry> hiddenMap = hidden.get(playerId);
-      if (hiddenMap != null && hiddenMap.containsKey(removedId)) {
+      if (isHiddenInstance(playerId, event.getEntity(), removedId)) {
         // 重新入队：用「加入时捕获的 removedId」，绝不在此读实体状态（它可能已跨区域）。
         rotation.add(event.getEntity(), removedId);
       }
@@ -1340,13 +1299,16 @@ public final class EntityCuller implements Listener {
       }
       // ② <b>近距跳过</b>：处于强制可见距离内的实体在本周期已被通道①处理过（近距一律恢复可见，
       //    见 {@link RecheckMode#RESTORE_ONLY}）；通道②对它再做一次 View / 视锥 / 判定是纯重复。
-      //    同世界是前提：跨世界时两侧坐标不可比，不能按距离下结论（这类条目仍走原路径）。
+      //    同世界是前提：跨世界时两侧坐标不可比，不能按距离下结论（保留条目等玩家返回）。
       //    必须放在「计数」之前：本通道的复检提交数因此下降，下降量恰好等于 recheckSkippedNear
       //    （既已隐藏的条目除外——它们在两条通道里本来就被去重，见下面的 countedByFirstPass）。
       World entityWorld = entity.getWorld();
       boolean sameWorld = entityWorld == cycle.world
           || playerWorld.equals(entityWorld.getName());
-      if (sameWorld && withinForceVisible(cycle, entity)) {
+      if (!sameWorld) {
+        continue;
+      }
+      if (withinForceVisible(cycle, entity)) {
         stats.recheckSkippedNear.increment();
         continue;
       }
@@ -1556,6 +1518,12 @@ public final class EntityCuller implements Listener {
       if (!worldName.equals(view.cycle.worldName)) {
         return;
       }
+      UUID playerId = player.getUniqueId();
+      TrackedRotation rotation = rotations.get(playerId);
+      TrackedRotation.Tracked registration = rotation == null ? null : rotation.registration(entity);
+      if (registration == null) {
+        return;
+      }
       BoundingBox box = view.box(entity);
       // 顶点直接写进「最多 ray-samples 个点」的一维数组：旧写法先建 double[][]（+ 最多 7 个内层数组）、
       // 再展平成第二个数组，每次提交 9 份短命分配。这里只有一份，且长度即提交长度。
@@ -1572,13 +1540,14 @@ public final class EntityCuller implements Listener {
       // 不放进 Request（引擎不关心它），由回投闭包携带，因此不需要改引擎契约。
       // 单工作线程下结论必按提交序到达（见 seqGuard），无需序号，省去每次回投的账本开销。
       long submitSeq = seqGuard ? submitSeqCounter.incrementAndGet() : NO_SUBMIT_SEQ;
-      OcclusionEngine.Request request = new OcclusionEngine.Request(player.getUniqueId(),
-          entity.getEntityId(), worldName, deadline, eyeX, eyeY, eyeZ, vertices,
-          (result, occluded) ->
-              // 回投发生在专用池线程：先跳回玩家/实体所属线程，再触碰任何 Bukkit API
-              Schedulers.onEntity(plugin, player,
-                  () -> publishAsync(player, entity, worldName, result, occluded, fromRecheck,
-                      submitSeq)));
+      OcclusionEngine.Request request = new OcclusionEngine.Request(playerId,
+          registration.id, worldName, deadline, eyeX, eyeY, eyeZ, vertices,
+          (result, occluded) -> Schedulers.onEntity(plugin, player, () -> {
+            // 玩家退出、实体停止追踪、同号实体接管或同一实例重新入队都会使旧判定作废。
+            if (rotations.get(playerId) == rotation && rotation.registration(entity) == registration) {
+              publishAsync(player, entity, worldName, result, occluded, fromRecheck, submitSeq);
+            }
+          }));
       // 拒收（队列满）不改变显示状态，由引擎计入 rejectedQueueFull 供真机观测（见诊断面板）。
       current.submit(request);
     } catch (Throwable throwable) {
@@ -1617,6 +1586,9 @@ public final class EntityCuller implements Listener {
     }
     if (!player.isOnline()) {
       return; // 退出已清账本；玩家已看不到该实体，无需（也不该）再动可见性
+    }
+    if (!worldName.equals(player.getWorld().getName())) {
+      return; // 实体仍在原世界，但玩家已经切维，不能再用原世界的几何结论。
     }
     // 乱序保护（放在「玩家在线」之后：离线玩家的迟到结果不会为它建序号账本，避免退出后再长出
     // 无人回收的条目）：多工作线程下同一实体的两份判定可能按完成顺序回投，旧结论若照常应用会把
@@ -1662,12 +1634,7 @@ public final class EntityCuller implements Listener {
    *
    * <p>{@code NO_SUBMIT_SEQ} 是兼容入口的哨兵：既不比较也不写账本。
    *
-   * <p><b>已知的微量残留（刻意不额外清理）</b>：若某实体已被 untrack（{@link #removeEntityState}
-   * 已清过它的账本）之后仍有在途判定回投，这里会为它重新建一条序号条目，而该实体已不在轮转队列、
-   * 不会再被 {@code removeEntityState} 清到，于是这条条目要留到玩家退出 / 插件停用才释放。这与既有
-   * {@code streaks} 的同类残留一致：每条只是一个 {@code Integer → Long} 条目，有界（≤ 该玩家追踪过的
-   * 实体数）且随退出整体释放。额外清理需要额外记录「刚摘除的 id」并引入新的竞态窗口，成本大于收益，
-   * 故不做。
+   * <p>正式回投在进入本方法前已复核轮转登记，离开追踪范围的旧结果不能重建序号条目。
    */
   private boolean acceptSubmitSeq(UUID playerId, int entityId, long submitSeq) {
     if (submitSeq == NO_SUBMIT_SEQ) {
@@ -2366,106 +2333,111 @@ public final class EntityCuller implements Listener {
    */
   static final class TrackedRotation {
 
-    /** 队列条目：加入时捕获的 entityId + 实体引用；之后只读 id，绝不读可能已跨区域的实体状态。 */
-    private record Tracked(int id, Entity entity) {
+    // 双索引不调用实体的 equals/hashCode；双向链表保证按加入顺序轮转，摘除不移动其余条目。
+    private final Map<Integer, Tracked> byId = new HashMap<>();
+    private final Map<Entity, Tracked> byEntity = new IdentityHashMap<>();
+    private Tracked first;
+    private Tracked last;
+    private Tracked cursor;
+
+    static final class Tracked {
+      private final int id;
+      private final Entity entity;
+      private Tracked previous;
+      private Tracked next;
+
+      Tracked(int id, Entity entity) {
+        this.id = id;
+        this.entity = entity;
+      }
     }
 
-    /**
-     * 环形数组：按加入顺序保存，游标在 {@code [0, size)} 上推进。
-     *
-     * <p>为什么用数组 + 游标而不是 {@code LinkedHashMap}：旧实现每周期全量扫描整个队列、再按预算过滤，
-     * 每周期开销 O(队列长度)；改为直接按下标取 {@code step} 个位置后降到 O(step)，语义（位置推进、
-     * 已隐藏按 id 跳过、有限周期内覆盖全部）完全不变。
-     */
-    private final List<Tracked> order = new ArrayList<>();
-    private int cursor;
-
-    /** 加入一个被追踪实体（按加入时捕获的 entityId 去重）。 */
-    synchronized void add(Entity entity) {
+    void add(Entity entity) {
       add(entity, entity.getEntityId());
     }
 
-    /**
-     * 加入一个被追踪实体，<b>entityId 由调用方给出</b>。
-     *
-     * <p>用于 untrack 场景：实体此时可能已经离开本区域，读 {@code getEntityId()} 会触发 Folia 线程校验
-     * 并刷 ERROR。调用方手里已有「加入时捕获的 id」，直接传进来即可，完全不碰实体状态。
-     */
-    synchronized void add(Entity entity, int id) {
-      for (Tracked tracked : order) {
-        if (tracked.id() == id) {
-          return;
+    /** 同一实例幂等；同号新实例替换旧登记并返回 true，调用方据此清除上一任的判定。 */
+    synchronized boolean add(Entity entity, int id) {
+      Tracked existing = byEntity.get(entity);
+      if (existing != null) {
+        if (existing.id == id) {
+          return false;
         }
+        unlink(existing);
       }
-      order.add(new Tracked(id, entity));
+      Tracked old = byId.get(id);
+      if (old != null) {
+        unlink(old);
+      }
+      Tracked node = new Tracked(id, entity);
+      byId.put(id, node);
+      byEntity.put(entity, node);
+      node.previous = last;
+      if (last == null) {
+        first = cursor = node;
+      } else {
+        last.next = node;
+      }
+      last = node;
+      return old != null;
     }
 
-    /**
-     * 按实例摘除（不读实体状态，供可能已跨区域的 untrack 事件使用）。
-     *
-     * @return 被摘除条目的 entityId（加入时捕获）；未找到返回 {@code -1}。
-     *         调用方据此清除该实体的辅助状态（防抖账本），无需再去读可能已跨区域的实体本身。
-     */
+    /** 返回该次登记的身份。即使同一个对象退出后重进，也会有新的登记。 */
+    synchronized Tracked registration(Entity entity) {
+      return byEntity.get(entity);
+    }
+
+    /** 使用登记时捕获的 id，移除跨区域实例时不读取任何实体状态。 */
     synchronized int remove(Entity entity) {
-      for (int index = 0; index < order.size(); index++) {
-        if (order.get(index).entity() == entity) {
-          int id = order.get(index).id();
-          order.remove(index);
-          if (cursor > index) {
-            cursor--;
-          }
-          return id;
-        }
+      Tracked node = byEntity.get(entity);
+      if (node == null) {
+        return -1;
       }
-      return -1;
+      unlink(node);
+      return node.id;
     }
 
-    /** 按 id 摘除一个不再被追踪的实体，并修正游标使「下一页」不被跳过。 */
     synchronized void remove(int entityId) {
-      for (int index = 0; index < order.size(); index++) {
-        if (order.get(index).id() == entityId) {
-          order.remove(index);
-          if (cursor > index) {
-            cursor--;
-          }
-          return;
-        }
+      Tracked node = byId.get(entityId);
+      if (node != null) {
+        unlink(node);
       }
     }
 
-    /**
-     * 当前轮转队列里的追踪实体数。
-     *
-     * <p>测试专用豁免：生产路径不读该值（复检只走 {@link #nextBatch(int)}），
-     * 本方法当前仅单测在用，保留以免破坏测试。
-     */
-    synchronized int size() {
-      return order.size();
+    private void unlink(Tracked node) {
+      byEntity.remove(node.entity);
+      byId.remove(node.id);
+      if (node.previous == null) {
+        first = node.next;
+      } else {
+        node.previous.next = node.next;
+      }
+      if (node.next == null) {
+        last = node.previous;
+      } else {
+        node.next.previous = node.previous;
+      }
+      if (cursor == node) {
+        cursor = node.next == null ? first : node.next;
+      }
+      node.previous = node.next = null;
     }
 
-    /**
-     * 取出本轮要复检的一小批追踪实体，并把游标推进一批，保证有限周期内覆盖全部追踪实体。
-     *
-     * <p><b>不再跳过已隐藏者</b>：隐藏条目也必须排到复检轮次，否则「遮挡物消失后恢复可见」在远距离
-     * 永远没有入口（通道①对远距离条目不打射线）。覆盖保证（{@code ceil(size / budget)} 个周期内遍历
-     * 全部位置）与射线成本上界（每周期至多 {@code budget} 次）都不受影响。
-     *
-     * <p>环形数组直接取 {@code step} 个位置：{@code start = cursor % size}，依次取
-     * {@code [start, start+step)}（回绕），位置数而非提交数推进，覆盖保证与旧实现一致。
-     */
+    synchronized int size() {
+      return byId.size();
+    }
+
+    /** 每轮最多取一圈，隐藏实体也要轮到，才能在远处遮挡消失时恢复。 */
     synchronized List<Entity> nextBatch(int budget) {
-      int size = order.size();
-      if (size == 0) {
-        cursor = 0;
+      if (cursor == null) {
         return List.of();
       }
-      int step = Math.min(Math.max(1, budget), size);
-      int start = Math.floorMod(cursor, size);
+      int step = Math.min(Math.max(1, budget), byId.size());
       List<Entity> batch = new ArrayList<>(step);
-      for (int offset = 0; offset < step; offset++) {
-        batch.add(order.get(Math.floorMod(start + offset, size)).entity());
+      for (int i = 0; i < step; i++) {
+        batch.add(cursor.entity);
+        cursor = cursor.next == null ? first : cursor.next;
       }
-      cursor = (start + step) % size;
       return batch;
     }
   }

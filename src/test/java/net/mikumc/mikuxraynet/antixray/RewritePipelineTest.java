@@ -266,4 +266,20 @@ class RewritePipelineTest {
       payloads.put(worldName + "," + chunkX + "," + chunkZ + "," + fingerprint, payload.get());
     }
   }
+
+  @Test
+  void missingDiskOcclusionCannotEvictUsefulMemoryEntryWhenRebuildFails() {
+    var cache = new RewriteCache<CachedChunk>(1, 8192, 600, value -> value.data().length);
+    var useful = new CachedChunk(12L, chunkBytes(), new int[] {0}, null);
+    cache.put("world", 1, 0, FINGERPRINT, useful);
+    FakeDisk disk = new FakeDisk();
+    disk.payloads.put("world,0,0," + FINGERPRINT,
+        DiskPayload.encode(11L, new int[] {0}, null, chunkBytes()));
+    var result = pipeline(new OcclusionStores(), cache, disk).rewrite(request(new byte[] {1}, 11L));
+    assertFalse(result.hit());
+    assertEquals(1, result.occlusionMissing());
+    assertTrue(result.result().failed());
+    assertNull(cache.get("world", 0, 0, FINGERPRINT));
+    assertEquals(useful, cache.get("world", 1, 0, FINGERPRINT));
+  }
 }

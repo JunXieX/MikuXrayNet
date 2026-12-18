@@ -1,5 +1,6 @@
 package net.mikumc.mikuxraynet.occlusion;
 
+import java.util.HashSet;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 
@@ -24,6 +25,9 @@ import java.util.concurrent.ConcurrentHashMap;
 public final class OcclusionStores {
 
   private final ConcurrentHashMap<String, OcclusionStore> byWorld = new ConcurrentHashMap<>();
+  // 只串行化首次建表、摘表和重新启用。已有表的查询不参与世界生命周期锁。
+  private final Object lifecycle = new Object();
+
   /**
    * 已卸载、但尚未重新加载的世界名。
    *
@@ -32,7 +36,7 @@ public final class OcclusionStores {
    * 新表，把旧世界的几何写进去；同名世界重新加载时它会被当成新世界数据读走（该显示却多藏）。
    * 墓碑由 {@link #reactivate(String)}（世界加载事件）解除，之后的写才允许建新表。
    */
-  private final Set<String> retired = ConcurrentHashMap.newKeySet();
+  private final Set<String> retired = new HashSet<>(); // 仅在 lifecycle 锁内访问
 
   /**
    * 取（必要时懒建）某世界的仓库；供<b>写入方</b>（建表 / 方块补丁）使用。
@@ -44,19 +48,13 @@ public final class OcclusionStores {
    */
   public OcclusionStore of(String worldName) {
     String key = worldName == null ? "" : worldName;
-    if (retired.contains(key)) {
-      return null;
+    OcclusionStore store = byWorld.get(key);
+    if (store != null) {
+      return store;
     }
-    OcclusionStore store = byWorld.computeIfAbsent(key, name -> new OcclusionStore());
-    // 建表与 removeWorld 交错：建的过程中世界被卸载，则它可能已带着旧地图进表（removeWorld 只摘到
-    // 当时的那个实例）。复查墓碑，命中就摘掉本次新建的表并关闭，绝不让它留在表里被同名新世界读走。
-    if (retired.contains(key)) {
-      if (byWorld.remove(key, store)) {
-        store.closeAndClear();
-      }
-      return null;
+    synchronized (lifecycle) {
+      return retired.contains(key) ? null : byWorld.computeIfAbsent(key, name -> new OcclusionStore());
     }
-    return store;
   }
 
   /** 只读查询某世界的仓库；不存在返回 {@code null}（射线按「无遮挡数据」fail-open 处理）。 */
@@ -69,30 +67,38 @@ public final class OcclusionStores {
     if (worldName == null) {
       return;
     }
-    OcclusionStore removed = byWorld.remove(worldName);
+    OcclusionStore removed;
+    synchronized (lifecycle) {
+      // 摘表和立墓碑对建表方是一次操作，不能在清理旧表期间重建同名表。
+      removed = byWorld.remove(worldName);
+      retired.add(worldName);
+    }
     if (removed != null) {
-      // 先置 closed（阻断在途写），再清空内容：改写工作线程可能正持有该仓库引用并在摘除之后继续
-      // 写入；若不清空，同名世界重新加载时这张「旧世界的表」会被当成新世界几何读走（该显示却多藏）。
+      // 清理可能等待在途的整列写入，避免在这里阻塞其他世界的首次建表。
       removed.closeAndClear();
     }
-    // 墓碑阻止在途任务用 of() 重建表；世界加载时由 reactivate 解除
-    retired.add(worldName);
   }
 
   /** 世界已（重新）加载：解除墓碑，允许为该世界名重建遮挡表。 */
   public void reactivate(String worldName) {
     if (worldName != null) {
-      retired.remove(worldName);
+      synchronized (lifecycle) {
+        retired.remove(worldName);
+      }
     }
   }
 
   /** 清空全部世界（插件停用 / 反矿透整体重建）。 */
   public void clear() {
-    for (OcclusionStore store : byWorld.values()) {
-      store.clear();
+    OcclusionStore[] detached;
+    synchronized (lifecycle) {
+      detached = byWorld.values().toArray(OcclusionStore[]::new);
+      byWorld.clear();
+      retired.clear();
     }
-    byWorld.clear();
-    retired.clear();
+    for (OcclusionStore store : detached) {
+      store.closeAndClear();
+    }
   }
 
   /** 当前驻留的 section 条目总数（诊断用，近似值；跨世界求和）。 */

@@ -1,7 +1,7 @@
 
 package net.mikumc.mikuxraynet.codec;
 
-import java.util.Arrays;
+import java.util.BitSet;
 import java.util.function.IntConsumer;
 import java.util.function.IntPredicate;
 import io.netty.buffer.ByteBuf;
@@ -133,42 +133,23 @@ public class ChunkSection {
   }
 
   int grow(int bitsPerBlock, int blockId) {
-    Palette palette = this.palette;
-    VarBitBuffer data = this.data;
-
-    this.setBitsPerBlock(bitsPerBlock, true);
-
-    // 升 direct（全局）格式时，位打包按注册表位宽写出：状态 id 必须落在 [0, 2^registryBits) 内。
-    // 间接调色板读侧只按 paletteCapacity（探测上限 262144）校验，自定义方块（CraftEngine 等）的
-    // id 可能 ≥ 2^registryBits（vanilla 约 3.2 万、registryBits=15 → 上限 32768，仅差几百）。
-    // 若不拦下，SimpleVarBitBuffer.set 会按位宽掩码把它静默截断成另一个状态（方块错乱、不计数、
-    // 不 fail-open）。这里显式拒绝，交由上层 rewrite 的 catch 按原包放行（与 bitsPerBlock 2/3、
-    // 调色板重复值等非法编码同一处置口径）。
-    if (this.palette instanceof DirectPalette) {
-      // 用 long 计算上界：位宽 32 时 1 << 32 在 Java 里按 32 取模等于 1（本分支当前只由 grow 进入、
-      // 位宽恒为注册表位宽，但上界表达式不应依赖那个前提）。
-      long stateLimit = 1L << this.bitsPerBlock;
-      for (int i = 0; i < data.size(); i++) {
-        int preBlockId = palette.valueFor(data.get(i));
-        if (preBlockId < 0 || preBlockId >= stateLimit) {
-          throw new IllegalArgumentException("状态 id " + preBlockId
-              + " 超出直接格式位宽 " + this.bitsPerBlock + " 的表示范围，放弃改写");
-        }
-        this.data.set(i, preBlockId);
+    int oldBits = this.bitsPerBlock;
+    Palette oldPalette = palette;
+    VarBitBuffer oldData = data;
+    try {
+      setBitsPerBlock(bitsPerBlock, true);
+      // 必须按原有状态重新登记。直接格式的 idFor 也会检查位宽，避免高位被掩掉。
+      for (int i = 0; i < SECTION_VOLUME; i++) {
+        int state = oldPalette.valueFor(oldData.get(i));
+        data.set(i, palette.idFor(state));
       }
-      if (blockId < 0 || blockId >= stateLimit) {
-        throw new IllegalArgumentException("伪装状态 id " + blockId
-            + " 超出直接格式位宽 " + this.bitsPerBlock + " 的表示范围，放弃改写");
-      }
-      return blockId;
+      return palette.idFor(blockId);
+    } catch (RuntimeException failure) {
+      this.bitsPerBlock = oldBits;
+      palette = oldPalette;
+      data = oldData;
+      throw failure;
     }
-
-    for (int i = 0; i < data.size(); i++) {
-      int preBlockId = palette.valueFor(data.get(i));
-      this.data.set(i, this.palette.idFor(preBlockId));
-    }
-
-    return this.palette.idFor(blockId);
   }
 
   static int positionToIndex(int x, int y, int z) {
@@ -181,8 +162,10 @@ public class ChunkSection {
   }
 
   public void setBlockState(int index, int blockId) {
-    this.modified = true;
     int prevBlockId = this.getBlockState(index);
+    int paletteIndex = this.palette.idFor(blockId);
+    this.data.set(index, paletteIndex);
+    this.modified = true;
 
     if (!registryAccessor.isAir(prevBlockId)) {
       --this.blockCount;
@@ -199,9 +182,6 @@ public class ChunkSection {
         ++this.fluidCount;
       }
     }
-
-    int paletteIndex = this.palette.idFor(blockId);
-    this.data.set(index, paletteIndex);
   }
 
   public int getBlockState(int index) {
@@ -525,7 +505,7 @@ public class ChunkSection {
    * 保留已完成替换的结果（宁可包体大，不可漏伪装）。
    *
    * @param verify true 时对裁剪前后的方块序列做自检，不一致即抛 {@link IllegalStateException}
-   *               （会额外分配两份 4096 长数组，仅在排查问题时开启）
+   *               （仅在实际裁剪时分配一份 4096 项快照）
    * @return 是否实际发生了裁剪（含降位宽）
    */
   public boolean compactPalette(boolean verify) {
@@ -549,197 +529,118 @@ public class ChunkSection {
       return false;
     }
 
-    int[] before = verify ? readAllBlockStates() : null;
-
-    // 1) 统计每个调色板条目的引用计数：调用方已提供（收集阶段 + 替换递减）时直接复用，
-    //    省掉一次 4096 格扫描；越界条目（改写期间 grow 新增）按「有引用」处理。
-    int[] frequency = new int[size];
-    if (knownCounts != null) {
-      for (int id = 0; id < size; id++) {
-        frequency[id] = id < knownCounts.length ? knownCounts[id] : 1;
-      }
-    } else {
+    // 完整的已知计数只读复用。扩容添加的条目在旧计数表之外，按仍被引用处理。
+    int[] frequency = knownCounts;
+    if (frequency == null) {
+      frequency = new int[size];
       for (int i = 0; i < SECTION_VOLUME; i++) {
-        frequency[this.data.get(i)]++;
+        frequency[data.get(i)]++;
       }
     }
 
-    // 2) 保留引用非 0 的条目（按原索引顺序压缩，同输入必然同输出，缓存可复用）
     int kept = 0;
     for (int id = 0; id < size; id++) {
-      if (frequency[id] > 0) {
+      if (id >= frequency.length || frequency[id] > 0) {
         kept++;
       }
     }
     if (kept == size) {
       return false;
     }
+    if (kept == 0) {
+      throw new IllegalStateException("调色板引用计数为空");
+    }
 
+    int[] before = verify ? readAllBlockStates() : null;
     int[] remap = new int[size];
     int[] values = new int[kept];
     int newId = 0;
     for (int id = 0; id < size; id++) {
-      if (frequency[id] > 0) {
+      if (id >= frequency.length || frequency[id] > 0) {
         remap[id] = newId;
-        values[newId] = indirectPalette.valueAt(id);
-        newId++;
+        values[newId++] = indirectPalette.valueAt(id);
       }
     }
 
-    // 3) 计算裁剪后的最小位宽并重建：kept ≤ size ⇒ targetBits ≤ bitsPerBlock，位宽单调不增
-    //   （间接调色板下限 4 位）。kept==1 时本方法仍是 4 位间接——更省的「单值调色板」表示由
-    //   {@link #downgradePalette(boolean)} 在其后单独完成（职责分离：此处只做裁剪与常规降位）。
-    int targetBits = Math.max(4, 32 - Integer.numberOfLeadingZeros(kept - 1));
-
-    if (targetBits == this.bitsPerBlock) {
-      // 位宽不变：原地压缩索引，只更新调色板
-      for (int i = 0; i < SECTION_VOLUME; i++) {
-        this.data.set(i, remap[this.data.get(i)]);
-      }
-      indirectPalette.retain(values);
-    } else {
-      // 降位宽：换更窄的位打包缓冲与更小容量的调色板，再按压缩索引重写全部 4096 项。
-      // 旧调色板/旧缓冲的取值已先提取到 values/remap，setBitsPerBlock 换掉引用后再整体写入。
-      VarBitBuffer oldData = this.data;
-      this.setBitsPerBlock(targetBits, true);
-      for (int i = 0; i < SECTION_VOLUME; i++) {
-        this.data.set(i, remap[oldData.get(i)]);
-      }
-      ((IndirectPalette) this.palette).retain(values);
+    VarBitBuffer oldData = data;
+    setBitsPerBlock(indirectBits(kept), true);
+    for (int i = 0; i < SECTION_VOLUME; i++) {
+      data.set(i, remap[oldData.get(i)]);
     }
-    this.modified = true;
-
-    if (verify && !Arrays.equals(before, readAllBlockStates())) {
-      throw new IllegalStateException("调色板裁剪自检失败：方块序列发生变化");
-    }
+    ((IndirectPalette) palette).retain(values);
+    modified = true;
+    verifyStates(before);
     return true;
   }
 
-  /**
-   * 调色板降级收尾：紧跟在 {@link #compactPalette(boolean)} 之后调用，把「收缩后仍偏大的」表示换成
-   * 线格式允许的更省表示，是「位宽预算封顶」的第二段收益。
-   *
-   * <p><b>为什么需要</b>：{@code compactPalette} 只做「按引用计数裁剪 + 位宽下压」，其下限是 4 位间接调色板：
-   * <ul>
-   *   <li><b>被引用状态数 == 1</b> 时它仍写 4 位间接调色板（4096 个索引 ≈ 2048 字节），而协议允许
-   *       <b>单值调色板</b>（{@code bitsPerBlock=0}：只写一个 VarInt 状态 id、无索引数组，约 10 字节）。
-   *       地下纯石头区把矿脉全部伪装成石头后整节只剩一种方块，属常见且白白多花约 2KB/节 的场景；</li>
-   *   <li><b>直接调色板（15 位）</b>改写后若被引用状态数 ≤ 256，应降回间接调色板并取最小位宽（4~8 位），
-   *       而不是继续写 15 位——原实现完全不处理直接调色板。</li>
-   * </ul>
-   *
-   * <p><b>语义与不变式</b>：只做「同一状态集合的等价重编码」，方块状态序列逐格不变；位宽<b>单调不增</b>
-   * （间接 → 单值降为 0；直接 15 位 → 间接 ≤ 8 位）。不满足降级条件（被引用状态数 &gt; 256、或版本不支持
-   * 单值调色板时的间接输入）返回 false 且不改动任何状态。
-   *
-   * <p><b>空节/全空气边界</b>：只按「数据实际引用的状态」判定，{@code blockCount} 与流体计数一律不动——
-   * 因此绝不会把「一种方块的实心节」错判成空节，也不会改变任何方块语义。
-   *
-   * <p>失败（内部不变量被破坏）由调用方兜底：放弃降级、保留已完成替换的结果（宁可包体大，不可漏伪装）。
-   *
-   * @param verify true 时对降级前后的方块序列做自检，不一致即抛 {@link IllegalStateException}
-   *               （由调用方 fail-open）；会额外分配两份 4096 长数组，仅在配置开启时使用
-   * @return 是否实际发生了降级
-   */
+  /** 只降级实际引用至多 256 个合法状态的直接段，或裁剪后只剩一个状态的间接段。 */
   public boolean downgradePalette(boolean verify) {
-    if (this.bitsPerBlock == 0) {
-      return false; // 已是单值调色板，无需降级
-    }
-    boolean direct = this.palette instanceof DirectPalette;
-    boolean indirect = this.palette instanceof IndirectPalette;
-    if (!direct && !indirect) {
+    boolean direct = palette instanceof DirectPalette;
+    if (!direct && (!(palette instanceof IndirectPalette) || palette.size() != 1)) {
       return false;
     }
-    if (indirect && this.palette.size() == 0) {
-      // 空调色板（损坏/异常输入）：数据里任何索引都越界。此处不降级，交由既有路径处理，
-      // 避免把一个「本可原样搬运」的节变成非预期异常。
+    int distinct = direct ? countDirectStates() : 1;
+    if (distinct == 0 || (!direct && !versionFlags.hasSingleValuePalette())) {
       return false;
     }
-    if (indirect && this.palette.size() != 1) {
-      // O(1) 早退：本方法只做「多状态 → 单状态」的降级。间接调色板经 compactPalette 之后
-      // 必然满足 distinct == palette.size()（未使用的条目已被 retain 掉），因此 size != 1 时
-      // 下面的 4096 × O(distinct) 收集循环注定以 distinct > 1 收场、返回 false。
-      // 该路径在 width-budget 默认开启时对**每个被改写的 section** 都会走到，
-      // 40~256 项时约 52 万次比较/section、1200 万次/区块，与改写主循环同量级——纯浪费。
-      return false;
+    if (!direct) {
+      // 单条目的间接调色板仍可能带非法索引，降为单值之前不能把坏数据静默抹平。
+      for (int i = 0; i < SECTION_VOLUME; i++) {
+        if (data.get(i) != 0) {
+          throw new IndexOutOfBoundsException("单条目调色板含非零索引");
+        }
+      }
     }
-
     int[] before = verify ? readAllBlockStates() : null;
-
-    // 统计数据实际引用到的「方块状态」集合（首次出现顺序；上限 257，超过 256 即无法降为间接）。
-    // 直接调色板的数据值即状态 id；间接调色板的数据值是本地索引，需经调色板换算成状态 id。
-    // 用线性查找而非哈希：降级只在「确实需要」时发生，且最多看 256 个不同状态，代价可忽略。
-    Palette currentPalette = this.palette;
-    int[] states = new int[257];
-    int distinct = 0;
-    // 直接调色板的数据值就是状态 id：损坏/伪造数据里的 id 仍可能超出反查表容量。
-    // 一旦越界，下面的 idFor 会在「已切换位宽与调色板之后」才抛异常，把这个 section 留成半改写的损坏态。
-    // 因此先在收集阶段拦下：越界即放弃降级、不改动任何状态（fail-open 的方向是「保持原表示」）。
-    //
-    // 判据必须与降级目标（IndirectPalette#idFor / read）同口径，即 paletteCapacity()——它覆盖
-    // vanilla 之后追加的自定义方块状态。用 getUniqueBlockStateCount()（仅 vanilla 映射数）会把
-    // 合法的自定义 id 误判为越界，让本该降位宽的 direct 段白占带宽。
-    int stateLimit = direct ? registryAccessor.paletteCapacity() : Integer.MAX_VALUE;
-    for (int i = 0; i < SECTION_VOLUME; i++) {
-      int state = direct ? this.data.get(i) : currentPalette.valueFor(this.data.get(i));
-      if (direct && (state < 0 || state >= stateLimit)) {
-        return false; // 越界状态 id：保持原表示，绝不做半途改写
-      }
-      boolean seen = false;
-      for (int j = 0; j < distinct; j++) {
-        if (states[j] == state) {
-          seen = true;
-          break;
-        }
-      }
-      if (!seen) {
-        if (distinct == states.length - 1) {
-          return false; // 引用状态数 > 256：无法降为间接，保持原表示（直接调色板继续用）
-        }
-        states[distinct++] = state;
+    if (distinct == 1 && versionFlags.hasSingleValuePalette()) {
+      int state = getBlockState(0);
+      bitsPerBlock = 0;
+      palette = new SingleValuePalette(this, state);
+      data = new ZeroVarBitBuffer(SECTION_VOLUME);
+    } else {
+      VarBitBuffer oldData = data;
+      setBitsPerBlock(indirectBits(distinct), true);
+      for (int i = 0; i < SECTION_VOLUME; i++) {
+        data.set(i, palette.idFor(oldData.get(i)));
       }
     }
-    if (distinct == 0) {
-      return false; // 无数据可读/空调色板：不降级（既不动损坏数据，也不把有方块的节错判成空）
-    }
-
-    if (distinct == 1) {
-      if (versionFlags.hasSingleValuePalette()) {
-        // 单值调色板：只写一个 VarInt 状态 id、无位打包数据（ZeroVarBitBuffer 恒读 0）。
-        // 为什么直接改字段而不复用 setBitsPerBlock：后者只能从 0 起建调色板（SingleValuePalette 初值 -1/0），
-        // 无法承载这里已知的唯一状态 id。
-        this.bitsPerBlock = 0;
-        this.palette = new SingleValuePalette(this, states[0]);
-        this.data = new ZeroVarBitBuffer(SECTION_VOLUME);
-        this.modified = true;
-        if (verify && !Arrays.equals(before, readAllBlockStates())) {
-          throw new IllegalStateException("调色板降级自检失败：方块序列发生变化");
-        }
-        return true;
-      }
-      // 版本不支持单值调色板：退化为最小位宽间接（4 位），语义不变（下面 indirect 分支会拦住，不会重复降级）
-    }
-
-    if (indirect) {
-      // 间接调色板经 compactPalette 收缩后，位宽已满足位宽-条目数的最小对应关系（除非上面 distinct==1 已降为单值）；
-      // 此处不再重复重建，保持「位宽单调不增」且不做无谓拷贝。
-      return false;
-    }
-
-    // 直接调色板 → 间接调色板：位宽取满足状态数的最小值（间接下限 4 位，上限 8 位）。
-    int targetBits = Math.max(4, 32 - Integer.numberOfLeadingZeros(distinct - 1));
-    VarBitBuffer oldData = this.data;
-    this.setBitsPerBlock(targetBits, true);
-    IndirectPalette rebuilt = (IndirectPalette) this.palette;
-    for (int i = 0; i < SECTION_VOLUME; i++) {
-      // oldData.get(i) 即方块状态 id（直接调色板语义），idFor 按首次出现顺序分配本地索引
-      this.data.set(i, rebuilt.idFor(oldData.get(i)));
-    }
-    this.modified = true;
-
-    if (verify && !Arrays.equals(before, readAllBlockStates())) {
-      throw new IllegalStateException("调色板降级自检失败：方块序列发生变化");
-    }
+    modified = true;
+    verifyStates(before);
     return true;
+  }
+
+  // 0 表示维持直接格式。先完整校验，避免换表后才发现自定义状态越界。
+  private int countDirectStates() {
+    int limit = registryAccessor.paletteCapacity();
+    BitSet seen = scratch.resetDirectStates();
+    int distinct = 0;
+    for (int i = 0; i < SECTION_VOLUME; i++) {
+      int state = data.get(i);
+      if (state < 0 || state >= limit) {
+        return 0;
+      }
+      if (!seen.get(state)) {
+        if (++distinct > 256) {
+          return 0;
+        }
+        seen.set(state);
+      }
+    }
+    return distinct;
+  }
+
+  private static int indirectBits(int size) {
+    return Math.max(4, Integer.SIZE - Integer.numberOfLeadingZeros(size - 1));
+  }
+
+  private void verifyStates(int[] before) {
+    if (before == null) {
+      return;
+    }
+    for (int i = 0; i < SECTION_VOLUME; i++) {
+      if (before[i] != getBlockState(i)) {
+        throw new IllegalStateException("调色板重编码自检失败：方块序列发生变化，位置 " + i);
+      }
+    }
   }
 }

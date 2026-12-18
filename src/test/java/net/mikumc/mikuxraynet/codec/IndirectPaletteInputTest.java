@@ -56,4 +56,25 @@ class IndirectPaletteInputTest {
       assertDoesNotThrow(() -> section.paletteIdFor(4));
     }
   }
+
+  @Test
+  void largerRecycledArrayDoesNotEnlargeTheNextRegistry() {
+    ChunkScratch.clearThreadLocals();
+    ChunkScratch warm = ChunkScratch.acquire();
+    warm.bytes(1024);
+    warm.recycle();
+    ChunkCodec codec = new ChunkCodec(registry(), MODERN);
+    try (Chunk chunk = codec.decode(twoEntrySection(), 1)) {
+      ChunkSection section = chunk.getSection(0);
+      assertThrows(IllegalArgumentException.class, () -> section.paletteIdFor(16));
+      assertDoesNotThrow(() -> section.paletteIdFor(4));
+    }
+    byte[] invalid = new TestChunkBuilder(MODERN)
+        .indirectSection(4, 4096, 0, new int[] {1, 16}, new int[4096], 0, new int[] {1}).build();
+    assertThrows(IndexOutOfBoundsException.class, () -> {
+      try (Chunk ignored = codec.decode(invalid, 1)) {
+        // 无论是否引用，越界条目都必须在读取调色板时被拒绝。
+      }
+    });
+  }
 }

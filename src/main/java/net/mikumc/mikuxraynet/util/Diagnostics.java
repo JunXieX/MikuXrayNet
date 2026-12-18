@@ -952,6 +952,19 @@ public final class Diagnostics {
     return samples.isEmpty() ? 0 : sum / (double) samples.size();
   }
 
+  /** 在全局区域线程冻结同一窗口的状态。异步线程只做格式化和写盘。 */
+  public record DumpWindow(Snapshot state, List<Sample> samples, long durationMillis,
+      String runtimeSection) {
+    public DumpWindow {
+      samples = samples == null ? List.of() : List.copyOf(samples);
+    }
+
+    String render(String timestamp, boolean reloadDuring, String sparkSection) {
+      return formatDump(state, timestamp) + formatSamples(samples, durationMillis, reloadDuring)
+          + trailingSections(sparkSection, runtimeSection);
+    }
+  }
+
   /**
    * 转储文本（采样段插在状态面板之后；Spark 段与运行环境段依次跟在采样段之后）。
    *
@@ -964,8 +977,8 @@ public final class Diagnostics {
    */
   public String dumpText(String timestamp, List<Sample> samples, long durationMillis,
       boolean reloadDuring, String sparkSection, String runtimeSection) {
-    return formatDump(snapshot(), timestamp) + formatSamples(samples, durationMillis, reloadDuring)
-        + trailingSections(sparkSection, runtimeSection);
+    return new DumpWindow(snapshot(), samples, durationMillis, runtimeSection)
+        .render(timestamp, reloadDuring, sparkSection);
   }
 
   /** 兼容调用（无 Spark 段）：等价于 {@code sparkSection = null}。 */
@@ -1047,13 +1060,17 @@ public final class Diagnostics {
    */
   public File writeDump(List<Sample> samples, long durationMillis, boolean reloadDuring,
       String sparkSection, String runtimeSection) throws IOException {
+    return writeDump(new DumpWindow(snapshot(), samples, durationMillis, runtimeSection),
+        reloadDuring, sparkSection);
+  }
+
+  public File writeDump(DumpWindow window, boolean reloadDuring, String sparkSection) throws IOException {
     String stamp = LocalDateTime.now().format(FILE_STAMP);
     File folder = plugin.getDataFolder();
     if (!folder.isDirectory() && !folder.mkdirs() && !folder.isDirectory()) {
       throw new IOException("无法创建数据目录：" + folder.getAbsolutePath());
     }
-    File file = writeNewDump(folder, stamp,
-        dumpText(stamp, samples, durationMillis, reloadDuring, sparkSection, runtimeSection));
+    File file = writeNewDump(folder, stamp, window.render(stamp, reloadDuring, sparkSection));
     int removed = pruneOldDumps(folder, MAX_DUMP_FILES);
     if (removed > 0) {
       // 只做一次 INFO：清理是正常行为，不需要 WARN 级别的噪音
